@@ -1,0 +1,73 @@
+require "minitest/autorun"
+require "logger"
+require "erb"
+require "timeout"
+require "rails"
+require "steam_queue"
+
+ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+ActiveRecord::Base.establish_connection(url: ENV.fetch("DATABASE_URL", "postgresql:///steam_queue_test"), max_connections: 15)
+ActiveRecord::Migration.verbose = false
+ActiveJob::Base.logger = Logger.new(ENV["LOG"] ? $stdout : nil)
+ActiveJob::Base.queue_adapter = :steam_queue
+
+ActiveRecord::Base.with_connection do |connection|
+  connection.execute("SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+end
+template = File.expand_path("../lib/generators/steam_queue/install/templates/create_steam_queue_tables.rb.tt", __dir__)
+eval(ERB.new(File.read(template)).result) # rubocop:disable Security/Eval
+CreateSteamQueueTables.new.migrate(:up)
+ActiveRecord::Base.with_connection do |connection|
+  connection.create_table(:events) do |t|
+    t.string :name
+    t.timestamptz :created_at, default: -> { "clock_timestamp()" }
+  end
+end
+
+class Event < ActiveRecord::Base
+  def self.names = order(:id).pluck(:name)
+end
+
+class ApplicationJob < ActiveJob::Base
+  include SteamQueue::Concurrency
+end
+
+class RecordJob < ApplicationJob
+  def perform(name) = Event.create!(name: name)
+end
+
+class LimitedJob < ApplicationJob
+  limits_concurrency key: ->(key, *) { key }, to: ->(_key, limit = 1) { limit }
+
+  def perform(key, _limit = 1) = Event.create!(name: key.to_s)
+end
+
+class SteamQueue::TestCase < ActiveSupport::TestCase
+  Job = SteamQueue::Job
+
+  setup do
+    ActiveRecord::Base.with_connection do |connection|
+      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, events RESTART IDENTITY")
+    end
+  end
+
+  def states = Job.order(:id).pluck(:state)
+
+  def wait_until(timeout = 10)
+    Timeout.timeout(timeout) { sleep 0.01 until yield }
+  end
+
+  def with_worker(**options)
+    worker = SteamQueue::Worker.new(polling_interval: 0.02, **options)
+    thread = Thread.new { worker.run }
+    thread.report_on_exception = false
+    yield worker
+  ensure
+    worker.stop
+    thread.join
+  end
+
+  def drain(**options)
+    with_worker(**options) { wait_until { Job.where.not(state: :failed).none? } }
+  end
+end

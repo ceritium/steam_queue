@@ -1,0 +1,7 @@
+source "https://rubygems.org"
+
+gemspec path: ".."
+
+gem "async"
+gem "good_job"
+gem "solid_queue"

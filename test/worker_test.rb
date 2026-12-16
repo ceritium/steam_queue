@@ -1,0 +1,176 @@
+require "test_helper"
+
+module WorkerTests
+  extend ActiveSupport::Concern
+
+  Job = SteamQueue::Job
+
+  class FailingJob < ApplicationJob
+    limits_concurrency key: "x"
+    def perform = raise("bad \xFF\0 bytes".b)
+  end
+
+  class RetriedJob < ApplicationJob
+    limits_concurrency key: "x"
+    retry_on ArgumentError, wait: 0, attempts: 3
+    def perform
+      Event.create!(name: "attempt #{executions}")
+      raise ArgumentError if executions < 3
+    end
+  end
+
+  class SleepJob < ApplicationJob
+    def perform(name, seconds)
+      Event.create!(name: "#{name} started")
+      sleep seconds
+      Event.create!(name: "#{name} finished")
+    end
+  end
+
+  included do
+    test "runs jobs, including those that become due" do
+      RecordJob.perform_later("now")
+      RecordJob.set(wait: 0.5).perform_later("later")
+      LimitedJob.set(wait: 0.2).perform_later("limited")
+      drain(**pool)
+      assert_equal %w[ now limited later ], Event.names
+    end
+
+    test "runs jobs by priority" do
+      [ 5, 1, 3 ].each { |priority| RecordJob.set(priority: priority).perform_later(priority.to_s) }
+      drain(**pool(1))
+      assert_equal %w[ 1 3 5 ], Event.names
+    end
+
+    test "only runs jobs from its queues" do
+      RecordJob.set(queue: :other).perform_later("other")
+      RecordJob.set(queue: :mailers).perform_later("mailers")
+      with_worker(queues: [ :default, :mailers ], **pool) { wait_until { Event.any? } and sleep 0.1 }
+      assert_equal %w[ mailers ], Event.names
+      assert_equal %w[ ready ], states
+    end
+
+    test "a failed job keeps its error, frees its slot and can be retried" do
+      2.times { FailingJob.perform_later }
+      with_worker(**pool) do
+        wait_until { states == %w[ failed failed ] }
+        assert_match(/\ARuntimeError: bad/, Job.first.error)
+        assert_match(/worker_test\.rb/, Job.first.error)
+      end
+
+      Job.first.retry!
+      assert_equal %w[ arriving failed ], states
+    end
+
+    test "retry_on enqueues the job again under the same limit" do
+      RetriedJob.perform_later
+      drain(**pool)
+      assert_equal [ "attempt 1", "attempt 2", "attempt 3" ], Event.names
+    end
+
+    test "stopping waits for running jobs and leaves the rest" do
+      SleepJob.perform_later("a", 0.3)
+      with_worker(**pool(1)) do
+        wait_until { Event.any? }
+        RecordJob.perform_later("b")
+      end
+      assert_equal [ "a started", "a finished" ], Event.names
+      assert_equal %w[ ready ], states
+      assert_equal 0, SteamQueue::ProcessRecord.count
+    end
+
+    test "stopping past the timeout kills running jobs and gives them back" do
+      SleepJob.perform_later("a", 30)
+      with_worker(shutdown_timeout: 0.1, **pool) { wait_until { Event.any? } }
+      assert_equal [ "a started" ], Event.names
+      assert_equal [ [ "ready", 0, nil ] ], Job.pluck(:state, :crashes, :process_id)
+    end
+
+    test "a pruned worker registers again, and can't finish the jobs it lost" do
+      SleepJob.perform_later("a", 0.5)
+      with_worker(heartbeat_interval: 0.1, **pool) do |worker|
+        wait_until { Event.any? }
+        pruned = worker.process_id
+        SteamQueue::Functions.call("steam_queue_release(?, true, 3)::text", pruned)
+        wait_until { worker.process_id != pruned }
+        wait_until { Job.none? }
+      end
+      assert_equal 2, Event.where(name: "a finished").count
+    end
+
+    test "claims whose response was lost are released" do
+      RecordJob.perform_later("a")
+      with_worker(queues: "none", heartbeat_interval: 0.2, **pool) do |worker|
+        wait_until { worker.process_id }
+        Job.claim(worker.process_id, [ "*" ], 1)
+        assert_equal %w[ running ], states
+        wait_until { states == %w[ ready ] }
+      end
+    end
+
+    test "keeps trying to finish a job while the database fails" do
+      RecordJob.perform_later("a")
+      failures = 3
+      flaky = Job.method(:finish).to_proc
+      Job.singleton_class.alias_method(:original_finish, :finish)
+      Job.singleton_class.silence_redefinition_of_method(:finish)
+      Job.define_singleton_method(:finish) do |*args|
+        raise ActiveRecord::ConnectionFailed, "down" if (failures -= 1) >= 0
+        flaky.call(*args)
+      end
+      drain(**pool)
+      assert_equal %w[ a ], Event.names
+    ensure
+      Job.singleton_class.silence_redefinition_of_method(:finish)
+      Job.singleton_class.alias_method(:finish, :original_finish)
+    end
+  end
+end
+
+class ThreadWorkerTest < SteamQueue::TestCase
+  include WorkerTests
+
+  def pool(size = 3) = { threads: size }
+end
+
+class FiberWorkerTest < SteamQueue::TestCase
+  include WorkerTests
+
+  def pool(size = 3) = { fibers: size }
+
+  test "runs many more jobs at once than it has connections" do
+    100.times { |i| SleepJob.perform_later(i, 0.5) }
+    started = Time.now
+    drain(**pool(100))
+    assert_operator Time.now - started, :<, 5
+    assert_equal 200, Event.count
+  end
+
+  test "requires fiber isolation" do
+    ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+    assert_raises(ArgumentError) { SteamQueue::Worker.new(fibers: 1).run }
+  ensure
+    ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+  end
+end
+
+class CrashTest < SteamQueue::TestCase
+  test "a dead worker's jobs go back to ready with their slot, until they crash too many" do
+    2.times { LimitedJob.perform_later("a") }
+    Job.admit(10)
+
+    2.times do |crashes|
+      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+      assert_equal 1, Job.claim(process_id, [ "*" ], 10).size
+      assert_not SteamQueue::ProcessRecord.reap(60, 2)
+
+      SteamQueue::ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '61 seconds'")
+      assert SteamQueue::ProcessRecord.reap(60, 2)
+      assert_empty Job.claim(process_id, [ "*" ], 10)
+      assert_not Job.finish(1, process_id)
+      assert_equal crashes + 1, Job.find(1).crashes
+      assert_equal (crashes.zero? ? %w[ ready blocked ] : %w[ failed ready ]), states
+    end
+    assert_match(/worker died 2 times/, Job.find(1).error)
+  end
+end

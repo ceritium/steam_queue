@@ -1,0 +1,87 @@
+require "test_helper"
+
+class RecurringTest < SteamQueue::TestCase
+  Record = SteamQueue::Recurring::Record
+
+  class KeywordsJob < ApplicationJob
+    def perform(list, name:) = Event.create!(name: "#{list.inspect} #{name}")
+  end
+
+  def recurring(schedule: "0 3 * * *", **options)
+    SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "args" => "a", "schedule" => schedule, **options.stringify_keys })
+  end
+
+  def miss_runs = Record.update_all("next_run_at = now() - interval '3 days'")
+
+  test "a run missed while every worker was down is enqueued once when one comes back" do
+    with_worker(recurring: recurring) { wait_until { Record.any? } and sleep 0.1 }
+    assert_empty Event.names
+    miss_runs
+
+    with_worker(recurring: recurring) { wait_until { Event.any? } and sleep 1.2 }
+    assert_equal %w[ a ], Event.names
+    assert_operator Record.first.next_run_at, :>, Time.now
+  end
+
+  test "each run is enqueued once with many workers" do
+    tasks = Array.new(8) { recurring }
+    tasks.each(&:sync)
+    5.times do
+      miss_runs
+      tasks.map { |task| Thread.new { task.enqueue_due } }.each(&:join)
+    end
+    assert_equal 5, Job.count
+  end
+
+  test "the next run isn't advanced if the job can't be enqueued, and doesn't affect other tasks" do
+    task = SteamQueue::Recurring.new(
+      bad: { class: "LimitedJob", args: [ "a", -1 ], schedule: "every hour" }, good: { class: "RecordJob", args: "a", schedule: "every hour" }
+    )
+    task.sync
+    miss_runs
+    task.enqueue_due
+    assert_equal 1, Job.count
+    assert_operator Record.find("bad").next_run_at, :<, Time.now
+  end
+
+  test "changing the schedule recalculates the next run" do
+    recurring.sync
+    miss_runs
+    recurring(schedule: "0 4 * * *").sync
+    assert_operator Record.first.next_run_at, :>, Time.now
+  end
+
+  test "schedules use the application's time zone unless they have their own" do
+    Time.use_zone("Asia/Tokyo") do
+      recurring.sync
+      assert_equal 3, Record.first.next_run_at.in_time_zone("Asia/Tokyo").hour
+      recurring(schedule: "0 3 * * * Europe/Madrid").sync
+      assert_equal 3, Record.first.next_run_at.in_time_zone("Europe/Madrid").hour
+    end
+  end
+
+  test "passes arguments, queue and priority" do
+    recurring(class: "RecurringTest::KeywordsJob", args: [ [ 1, 2 ], { "name" => "x" } ], queue: "low", priority: 7).tap(&:sync).tap { miss_runs }.enqueue_due
+    assert_equal [ [ "low", 7 ] ], Job.pluck(:queue, :priority)
+    drain
+    assert_equal [ "[1, 2] x" ], Event.names
+  end
+
+  test "rejects invalid tasks" do
+    assert_raises(ArgumentError) { recurring(schedule: "whenever") }
+    assert_raises(ArgumentError) { recurring(class: "Missing") }
+  end
+
+  test "reads tasks for the environment" do
+    tasks = { "task" => { "class" => "RecordJob", "schedule" => "every hour" } }
+    { { "production" => tasks } => 0, { "test" => tasks } => 1, tasks => 1 }.each do |config, count|
+      Tempfile.create([ "recurring", ".yml" ]) do |file|
+        file.write(config.to_yaml)
+        file.flush
+        Record.delete_all
+        SteamQueue::Recurring.from_file(file.path, "test").sync
+        assert_equal count, Record.count
+      end
+    end
+  end
+end
