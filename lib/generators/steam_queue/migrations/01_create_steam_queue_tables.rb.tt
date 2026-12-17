@@ -1,6 +1,6 @@
 class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
   def change
-    create_table :steam_queue_jobs do |t|
+    create_table :steam_queue_jobs, comment: "SteamQueue 1" do |t|
       t.string :active_job_id, null: false
       # Limited so that they always fit in the indexes: a longer one would fail once the job is already enqueued
       t.string :queue, null: false, limit: 255
@@ -98,11 +98,8 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
     reversible do |direction|
       direction.up { SteamQueue::Functions.install }
       direction.down do
-        execute <<~SQL
-          DROP FUNCTION IF EXISTS steam_queue_fill, steam_queue_admit, steam_queue_claim, steam_queue_finish,
-            steam_queue_release, steam_queue_reap, steam_queue_set_limit, steam_queue_in_use,
-            steam_queue_hand_over, steam_queue_reprioritize
-        SQL
+        execute "DROP TRIGGER IF EXISTS steam_queue_reprioritize ON steam_queue_jobs"
+        SteamQueue::Functions.drop(except: nil)
       end
     end
   end

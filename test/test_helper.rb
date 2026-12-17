@@ -16,7 +16,7 @@ ActiveJob::Base.include ActiveJob::EnqueueAfterTransactionCommit
 ActiveRecord::Base.with_connection do |connection|
   connection.execute("SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public")
 end
-template = File.expand_path("../lib/generators/steam_queue/install/templates/create_steam_queue_tables.rb.tt", __dir__)
+template = File.expand_path("../lib/generators/steam_queue/migrations/01_create_steam_queue_tables.rb.tt", __dir__)
 eval(ERB.new(File.read(template)).result) # rubocop:disable Security/Eval
 CreateSteamQueueTables.new.migrate(:up)
 ActiveRecord::Base.with_connection do |connection|

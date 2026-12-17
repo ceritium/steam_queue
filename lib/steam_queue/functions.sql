@@ -162,11 +162,11 @@ END $$;
 
 -- Takes the jobs of a process that died, or that stopped without waiting for them. They may have run in part, so they go
 -- back to ready, with their slot, only to raise an error in another worker. Each job decides what to do with it.
--- Returns whether it did anything. A host that disappears can leave a transaction open with one of the jobs locked.
+-- Returns the jobs that failed, or NULL if it did nothing. A host that disappears can leave a transaction open with one of the jobs locked.
 -- Those are left for another time, with the process marked as dead so that it can't claim more if it comes back.
-CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, keep boolean) RETURNS boolean
+CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, keep boolean) RETURNS bigint[]
   LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
-DECLARE ids bigint[]; job record;
+DECLARE ids bigint[]; job record; failed bigint[] := '{}';
 BEGIN
   -- Waits for its claims
   PERFORM FROM steam_queue_processes WHERE id = p FOR UPDATE;
@@ -181,13 +181,14 @@ BEGIN
   UPDATE steam_queue_jobs SET crashes = crashes + 1 WHERE id = ANY(ids) AND crashed;
   FOR job IN SELECT id, key FROM steam_queue_jobs WHERE id = ANY(ids) AND crashes >= 3 ORDER BY key LOOP
     UPDATE steam_queue_jobs SET state = 4, process_id = NULL, error = 'SteamQueue::WorkerDied: The worker died 3 times with this job' WHERE id = job.id;
+    failed := failed || job.id;
     PERFORM steam_queue_hand_over(job.key);
   END LOOP;
   UPDATE steam_queue_jobs SET state = 1, process_id = NULL, interrupted_by = coalesce(interrupted_by, p),
     interruption = coalesce(interruption, CASE WHEN crashed THEN 4 ELSE 5 END) WHERE id = ANY(ids) AND state + 0 = 3;
 
   DELETE FROM steam_queue_processes WHERE id = p AND NOT EXISTS (SELECT FROM steam_queue_jobs WHERE process_id = p AND state = 3);
-  RETURN FOUND OR ids <> '{}';
+  RETURN CASE WHEN FOUND OR ids <> '{}' THEN failed END;
 END $$;
 
 -- Whether any job of a key has a slot, or is blocked
@@ -197,9 +198,9 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
   FROM steam_queue_keys WHERE key = k
 $$;
 
--- Releases the jobs of one dead process and returns true. If there isn't any, deletes idle keys.
-CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, keep boolean) RETURNS boolean LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
-DECLARE p bigint; ks text[];
+-- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, deletes idle keys.
+CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+DECLARE p bigint; ks text[]; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
   SELECT id INTO p FROM steam_queue_processes
@@ -208,7 +209,8 @@ BEGIN
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
   END IF;
-  IF p IS NOT NULL AND steam_queue_release(p, true, keep) THEN RETURN true; END IF;
+  IF p IS NOT NULL THEN failed := steam_queue_release(p, true, keep); END IF;
+  IF failed IS NOT NULL THEN RETURN failed; END IF;
 
   -- Checked again once locked: a job may have been admitted after the first snapshot.
   SELECT array_agg(key) INTO ks FROM (
@@ -220,7 +222,7 @@ BEGIN
   PERFORM steam_queue_fill(key, true) FROM (
     SELECT key FROM steam_queue_keys k WHERE coalesce(limit_override, job_limit) > 0 AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked AND NOT slots)
     LIMIT 1000 FOR UPDATE SKIP LOCKED) stuck;
-  RETURN false;
+  RETURN NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION steam_queue_set_limit(k text, n int) RETURNS void LANGUAGE plpgsql AS $$
@@ -238,5 +240,11 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE TRIGGER steam_queue_reprioritize AFTER UPDATE OF priority ON steam_queue_jobs
-  FOR EACH ROW WHEN (NEW.state = 2 AND NEW.priority < OLD.priority) EXECUTE FUNCTION steam_queue_reprioritize();
+-- Even replacing it waits for every transaction that has enqueued a job, and makes the next ones wait
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgname = 'steam_queue_reprioritize' AND tgrelid = 'steam_queue_jobs'::regclass) THEN
+    CREATE TRIGGER steam_queue_reprioritize AFTER UPDATE OF priority ON steam_queue_jobs
+      FOR EACH ROW WHEN (NEW.state = 2 AND NEW.priority < OLD.priority) EXECUTE FUNCTION steam_queue_reprioritize();
+  END IF;
+END $$;

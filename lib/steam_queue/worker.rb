@@ -46,6 +46,7 @@ module SteamQueue
     # Blocks until #stop is called, from a signal handler or another thread
     def run
       Functions.ensure!
+      warn_about_settings
       OpenTransactions.watch
       # With a connection of its own, so that its heartbeats don't have to wait for the jobs to give theirs back
       ActiveRecord::Base.connection_pool.with_connection { work }
@@ -69,6 +70,19 @@ module SteamQueue
     end
 
     private
+      def warn_about_settings
+        if ActiveJob::Base.try(:enqueue_after_transaction_commit)
+          SteamQueue.warn "Jobs aren't committed with the transaction that enqueues them, and are lost if the process dies in " \
+            "between. Set config.active_job.enqueue_after_transaction_commit = false"
+        end
+
+        isolation = Functions.call("current_setting('default_transaction_isolation')")
+        if isolation != "read committed"
+          SteamQueue.warn "default_transaction_isolation is #{isolation}, and with anything but read committed the jobs with a " \
+            "concurrency limit can be left waiting. Set it only in the transactions that need it"
+        end
+      end
+
       def work
         @recurring.sync
         @pool.start
@@ -166,7 +180,7 @@ module SteamQueue
         outcome, error, retries = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
       ensure
         begin
-          finish(id, process_id, outcome, error && describe(error), retries || [])
+          finish(id, process_id, outcome, error, retries || [])
           @unsettled_batches[batch_id] = true if batch_id && !batch_callback
         ensure
           @running.delete([ process_id, id ])
@@ -204,12 +218,14 @@ module SteamQueue
         begin
           return if @abandoned
 
-          granted = Job.finish(id, process_id, outcome, error, retries:)
+          granted = Job.finish(id, process_id, outcome, error && describe(error), retries:)
           @granted << granted if granted&.positive?
+          # As jobs are run, so that the connections it uses are given back
+          ActiveJob::Callbacks.run_callbacks(:execute) { SteamQueue.failed(id, error) } if granted && outcome == :failed
         rescue => failure
           SteamQueue.report(failure)
           if retries.any? && invalid?(failure)
-            outcome, error, retries = :failed, describe(failure), []
+            outcome, error, retries = :failed, failure, []
             retry
           end
           sleep delay

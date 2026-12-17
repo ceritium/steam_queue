@@ -101,6 +101,8 @@ module SteamQueue
         end
     end
 
+    def job_class = payload["job_class"]
+
     # Puts a failed job back in the queue
     def retry!
       with_lock do

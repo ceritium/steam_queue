@@ -17,7 +17,7 @@ def create_schema
   ActiveRecord::Migration.verbose = false
   root = Gem.loaded_specs.fetch(QUEUE).full_gem_path
   case QUEUE
-  when "steam_queue" then migrate "#{root}/lib/generators/steam_queue/install/templates/create_steam_queue_tables.rb.tt", "CreateSteamQueueTables"
+  when "steam_queue" then migrate "#{root}/lib/generators/steam_queue/migrations/01_create_steam_queue_tables.rb.tt", "CreateSteamQueueTables"
   when "good_job" then migrate "#{root}/lib/generators/good_job/templates/install/migrations/create_good_jobs.rb.erb", "CreateGoodJobs"
   when "solid_queue" then silence_stream { load "#{root}/lib/generators/solid_queue/install/templates/db/queue_schema.rb" }
   end

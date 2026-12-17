@@ -12,6 +12,8 @@ An Active Job backend for PostgreSQL that lives in your application's database. 
 
 ## Installation
 
+It needs Ruby 3.4, Rails 8.1 and PostgreSQL 15, or later versions.
+
 ```ruby
 gem "steam_queue"
 gem "async" # only for fibers
@@ -179,6 +181,17 @@ A job is never lost, and it isn't repeated unless you ask for it. If something g
 - A job that leaves a transaction open fails, as its changes are rolled back.
 - Every execution is [recorded](#history), with its error.
 
+Failures go to [`Rails.error`](https://guides.rubyonrails.org/error_reporting.html). To send them somewhere else, set a callback. It receives the error and the `SteamQueue::Job`, once the job has failed for good, whatever the reason:
+
+```ruby
+# config/initializers/steam_queue.rb
+SteamQueue.on_failure = ->(error, job) do
+  Sentry.capture_exception(error, extra: { job_id: job.id, job_class: job.job_class })
+end
+```
+
+It's called once, right after the job fails, so it isn't if the worker is killed at that moment. Error trackers with an Active Job integration already report the errors that jobs raise; check that you don't get them twice.
+
 ### Interrupted jobs
 
 Jobs that can run again, e.g. because they're idempotent, say so with Active Job's own `retry_on`. `discard_on` and `rescue_from` work too:
@@ -249,7 +262,19 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
   - Both need care with the query: today each claim is a single scan of a partial index.
 - Ractor workers, once Rails supports running applications in ractors.
 
+## Upgrading
+
+```sh
+bundle update steam_queue
+bin/rails generate steam_queue:update   # copies the new migrations, if there are any
+bin/rails db:migrate
+```
+
+Migrate before you deploy the workers: the new ones don't start until the tables are up to date, and the old ones go on working meanwhile.
+
 ## Development
+
+To change the tables or `functions.sql`, add a migration to `lib/generators/steam_queue/migrations` that also sets the new version in the comment of `steam_queue_jobs` and runs `SteamQueue::Functions.install`. The workers of the previous version must work with the new functions: add arguments with a default value, and columns at the end.
 
 ```sh
 createdb steam_queue_test

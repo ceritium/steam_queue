@@ -42,6 +42,9 @@ module SteamQueue
     # How long finished batches are kept, unless they still have jobs. Nil keeps them forever.
     attr_accessor :keep_batches_for
 
+    # Called with the error and the SteamQueue::Job when a job fails, once it's committed. By default it goes to Rails.error.
+    attr_accessor :on_failure
+
     # Overrides the limit its jobs give to a key; 0 pauses it and nil removes the override.
     # Holds the key's lock until commit, so avoid calling it inside a long transaction.
     def set_limit(key, limit)
@@ -57,16 +60,33 @@ module SteamQueue
       logger.respond_to?(:silence) ? logger.silence(&) : yield
     end
 
+    def failed(id, error)
+      # It may have been deleted already
+      job = Job.find_by(id: id) or return
+      on_failure&.call(error, job)
+    rescue Exception => failure
+      report(failure)
+      report(error)
+    end
+
+    def warn(message)
+      ActiveJob::Base.logger&.warn { "[SteamQueue] #{message}" }
+    end
+
     def report(error)
       ActiveJob::Base.logger&.error { "[SteamQueue] #{error.class}: #{error.message}" }
       ActiveSupport.error_reporter&.report(error, handled: true, source: "steam_queue")
     rescue => failure
       # Neither a logger nor an error with a broken message can stop a worker
-      warn "[SteamQueue] #{failure.class} reporting #{error.class}"
+      Kernel.warn "[SteamQueue] #{failure.class} reporting #{error.class}"
     end
   end
 
   self.keep_executions_for = 1.day
   self.record_arguments = true
   self.keep_batches_for = 1.day
+  # Rails.error ignores the errors that it already has, which are most
+  self.on_failure = ->(error, job) do
+    ActiveSupport.error_reporter&.report(error, handled: false, source: "steam_queue", context: { job_id: job.id, job_class: job.job_class })
+  end
 end

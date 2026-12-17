@@ -22,17 +22,17 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 ## Transactions
 
-13. **Rails 8.2 defaults to `enqueue_after_transaction_commit = true`**, which breaks the guarantee this gem is about. The generator sets it to `false` for the whole app. Should the adapter ignore it, or warn at boot?
+13. **Rails 8.2 defaults to `enqueue_after_transaction_commit = true`**, which breaks the guarantee this gem is about. The generator sets it to `false` for the whole app, and workers warn if it isn't. Should the adapter ignore it?
 14. **Only `ActiveRecord::Base`'s database is supported.** Should the queue be able to live in another one, losing the transactions?
 
 ## Design
 
 15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or at the next heartbeat if the key was left without any. Is that enough, or should that be forbidden with a trigger?
-16. **The functions are created by the migration or at boot.** There's no way yet to upgrade them when the gem changes.
+16. **Upgrades**: each change of the tables or the functions is a migration. Old workers run with the new functions during a deploy, which only works if each change is compatible with the previous version. Nothing checks that yet.
 17. **Executions are kept for a day**, like Solid Queue's finished jobs; GoodJob keeps them for 14. They include the arguments, unless the job has `log_arguments = false` or with `SteamQueue.record_arguments = false`. Should they be left out by default? There's no dashboard.
 18. **Queues**: wildcards and priorities between them (see Ideas in the README).
 19. **PgBouncer** in transaction mode should work, without `LISTEN`/`NOTIFY`, but hasn't been tested.
 20. **Partitioned tables.** Not for the queue: partitioning by state would move the row to another partition in each change, which costs more than a partial index. For the history, partitions by day would delete old jobs by dropping a table. Not needed yet, as someone has to create the partitions: a worker deletes about 300,000 old jobs per second on a laptop.
 21. **Interrupted jobs fail unless they handle the error**, also when a deploy cuts them off. Solid Queue, GoodJob and Sidekiq run them again in that case. An interrupted job keeps its slot until a worker of its queue has a free thread to raise the error.
 22. **Keys are limited to 512 characters and queues to 255.** Longer ones raise when enqueueing. Should long keys be hashed instead?
-23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Should it be checked at boot?
+23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Workers warn about it. Should they refuse to start?

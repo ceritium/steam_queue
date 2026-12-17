@@ -13,12 +13,19 @@ module SteamQueue
       end
 
       def release(id, crashed: false)
-        Functions.call("steam_queue_release(?, ?, ?)::text", id, crashed, !!SteamQueue.keep_executions_for)
+        failed Functions.call("steam_queue_release(?, ?, ?)::text", id, crashed, !!SteamQueue.keep_executions_for)
       end
 
       def reap(alive_threshold)
-        Functions.call("steam_queue_reap(?::float8, ?)", alive_threshold.to_f, !!SteamQueue.keep_executions_for)
+        failed Functions.call("steam_queue_reap(?::float8, ?)::text", alive_threshold.to_f, !!SteamQueue.keep_executions_for)
       end
+
+      private
+        # Whether it did anything
+        def failed(ids)
+          ids&.scan(/\d+/) { |id| SteamQueue.failed(id.to_i, WorkerDied.new("The worker died 3 times with this job")) }
+          !ids.nil?
+        end
     end
   end
 end
