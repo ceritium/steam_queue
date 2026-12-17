@@ -74,13 +74,14 @@ class BacklogTest < SteamQueue::TestCase
   end
 
   test "a job with more priority doesn't wait for the rest" do
-    200.times { SlowRecordJob.set(priority: 5).perform_later("low") }
+    # They'd take 20 s
+    ActiveJob.perform_all_later(Array.new(1000) { SlowRecordJob.new("low").set(priority: 5) })
     with_worker(threads: 1) do
       wait_until { Event.count > 20 }
       RecordJob.set(priority: 1).perform_later("high")
-      wait_until { Event.count == 201 }
+      wait_until(15) { Event.exists?(name: "high") }
     end
-    assert_operator Event.names.index("high"), :<, 150
+    assert Job.exists?(priority: 5)
   end
 
   test "admitting scheduled jobs" do

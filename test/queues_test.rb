@@ -83,13 +83,14 @@ class QueuesTest < SteamQueue::TestCase
   end
 
   test "a job in an important queue goes before those that were waiting" do
-    20.times { SlowJob.set(queue: "low").perform_later("low") }
+    # They'd take 20 s
+    ActiveJob.perform_all_later(Array.new(1000) { SlowJob.new("low").set(queue: "low") })
     with_worker(queues: [ "critical", "low" ], threads: 1) do
       wait_until { Event.count > 3 }
       enqueue "critical"
-      wait_until { Event.count == 21 }
+      wait_until(15) { Event.exists?(name: "critical") }
     end
-    assert_operator Event.names.index("critical"), :<, 15
+    assert Job.exists?(queue: "low")
   end
 
   test "jobs that wait for a slot in a queue found with a pattern" do

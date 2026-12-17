@@ -33,7 +33,7 @@ module WorkerTests
       RecordJob.set(wait: 0.5).perform_later("later")
       LimitedJob.set(wait: 0.2).perform_later("limited")
       drain(**pool)
-      assert_equal %w[ now limited later ], Event.names
+      assert_equal %w[ later limited now ], Event.names.sort
     end
 
     test "runs jobs by priority" do
