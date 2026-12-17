@@ -14,6 +14,11 @@ class BenchmarkApp < Rails::Application
   config.active_job.queue_adapter = QUEUE.to_sym
   config.active_support.isolation_level = :fiber if ENV["FIBERS"]
 
+  if QUEUE == "steam_queue"
+    SteamQueue.listen_notify = SYSTEM.end_with?("listen")
+    SteamQueue.keep_finished_jobs_for = 1.day if SYSTEM.end_with?("history")
+  end
+
   # Steam Queue doesn't keep finished jobs, so the others don't either
   config.solid_queue.preserve_finished_jobs = false if QUEUE == "solid_queue"
   if QUEUE == "good_job"
@@ -29,11 +34,20 @@ class NoopJob < ActiveJob::Base
   def perform = MARKS.syswrite(".")
 end
 
+# GoodJob gives arguments to the callbacks
+class BatchDoneJob < ActiveJob::Base
+  def perform(*) = MARKS.syswrite(".")
+end
+
 class IoJob < ActiveJob::Base
   def perform
     sleep 0.05
     MARKS.syswrite(".")
   end
+end
+
+class PayloadJob < ActiveJob::Base
+  def perform(_text) = MARKS.syswrite(".")
 end
 
 class LatencyJob < ActiveJob::Base

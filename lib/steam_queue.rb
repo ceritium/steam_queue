@@ -1,14 +1,21 @@
 require "active_job"
 require "active_record"
+require "active_support/core_ext/integer/time"
 require "steam_queue/version"
 require "steam_queue/concurrency"
+require "steam_queue/active_job_extensions"
 require "active_job/queue_adapters/steam_queue_adapter"
 
 module SteamQueue
   # Autoloaded so that requiring the gem doesn't load Active Record before the app configures it
   autoload :Functions, "steam_queue/functions"
   autoload :Job, "steam_queue/job"
+  autoload :Batch, "steam_queue/batch"
+  autoload :Execution, "steam_queue/execution"
+  autoload :FinishedJob, "steam_queue/finished_job"
   autoload :ProcessRecord, "steam_queue/process_record"
+  autoload :Listener, "steam_queue/listener"
+  autoload :Notifier, "steam_queue/notifier"
   autoload :Pool, "steam_queue/pool"
   autoload :ThreadPool, "steam_queue/thread_pool"
   autoload :FiberPool, "steam_queue/fiber_pool"
@@ -20,6 +27,15 @@ module SteamQueue
 
   class << self
     attr_accessor :stopping
+
+    # Whether enqueueing notifies idle workers, instead of having them wait for their next poll
+    attr_accessor :listen_notify
+
+    # How long finished jobs are kept, in SteamQueue::FinishedJob. Nil deletes them as they finish.
+    attr_accessor :keep_finished_jobs_for
+
+    # How long finished batches are kept, unless they still have jobs
+    attr_accessor :keep_batches_for
 
     # Overrides the limit its jobs give to a key; 0 pauses it and nil removes the override.
     # Holds the key's lock until commit, so avoid calling it inside a long transaction.
@@ -41,4 +57,6 @@ module SteamQueue
       ActiveSupport.error_reporter&.report(error, handled: true, source: "steam_queue")
     end
   end
+
+  self.keep_batches_for = 1.day
 end

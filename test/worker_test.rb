@@ -173,4 +173,26 @@ class CrashTest < SteamQueue::TestCase
     end
     assert_match(/worker died 2 times/, Job.find(1).error)
   end
+
+  test "a dead worker that left a job locked doesn't block the others" do
+    %w[ locked free ].each do |name|
+      RecordJob.perform_later(name)
+      Job.claim(SteamQueue::ProcessRecord.register(SecureRandom.uuid), [ "*" ], 1)
+    end
+    SteamQueue::ProcessRecord.update_all("last_heartbeat_at = now() - interval '1 hour'")
+
+    locked, unlock = Thread::Queue.new, Thread::Queue.new
+    transaction = Thread.new { Job.transaction { Job.lock.find(1); locked << true; unlock.pop } }
+    locked.pop
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30) do
+      RecordJob.perform_later("new")
+      wait_until(20) { Event.count == 2 }
+      assert_equal [ "free", "new" ], Event.names.sort
+      unlock << true
+      wait_until { Event.count == 3 }
+    end
+  ensure
+    unlock << true
+    transaction.join
+  end
 end

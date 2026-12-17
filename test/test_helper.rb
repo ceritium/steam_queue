@@ -47,7 +47,7 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
 
   setup do
     ActiveRecord::Base.with_connection do |connection|
-      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, events RESTART IDENTITY")
+      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_batches, steam_queue_finished_jobs, events RESTART IDENTITY")
     end
   end
 
@@ -68,6 +68,8 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
   end
 
   def drain(**options)
-    with_worker(**options) { wait_until { Job.where.not(state: :failed).none? } }
+    pending = Job.where.not(state: :failed)
+    # Settling a batch can enqueue more jobs
+    with_worker(**options) { wait_until { pending.none? && SteamQueue::Batch.unsettled.none? && pending.none? } }
   end
 end

@@ -1,0 +1,47 @@
+require "active_support/lazy_load_hooks"
+
+module SteamQueue
+  module ActiveJobExtensions
+    module Continuable
+      def checkpoint!
+        SteamQueue::Execution.current&.then { |execution| execution.checkpoint(self) if execution.of?(self) }
+        super
+      end
+
+      private
+        # Active Job resumes a job that fails after advancing. If that was rolled back it would fail forever.
+        def resume_job(exception)
+          execution = SteamQueue::Execution.current
+          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && !execution.advanced?
+
+          super
+        end
+    end
+
+    # A deferred job would be enqueued when the batch is already closed
+    module Enqueuing
+      def self.validate!(active_job)
+        return unless active_job.class.enqueue_after_transaction_commit && SteamQueue::Batch.open
+        return unless active_job.class.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
+
+        raise ArgumentError, "#{active_job.class} can't join a batch with enqueue_after_transaction_commit = true"
+      end
+
+      def enqueue(...)
+        Enqueuing.validate!(self)
+        super
+      end
+    end
+
+    module BulkEnqueuing
+      def perform_all_later(*jobs)
+        jobs.flatten.each { |job| Enqueuing.validate!(job) }
+        super
+      end
+    end
+  end
+end
+
+ActiveSupport.on_load(:active_job) { prepend SteamQueue::ActiveJobExtensions::Enqueuing }
+ActiveSupport.on_load(:active_job_continuable) { prepend SteamQueue::ActiveJobExtensions::Continuable }
+ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing

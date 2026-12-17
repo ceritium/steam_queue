@@ -5,6 +5,8 @@ An Active Job backend for PostgreSQL that lives in your application's database. 
 - **Transactional.** Enqueueing is a single `INSERT` on your connection: the job commits or rolls back with your data, and takes no lock that other transactions or workers could wait for.
 - **Concurrency limits** by key, with dynamic limits. A blocked job isn't picked up until it has a slot.
 - **Threads or fibers.**
+- **Batches** that enqueue other jobs when they finish.
+- **Continuations that survive `kill -9`**, with their progress committed in your own transactions.
 - **Recurring jobs that aren't lost** if no worker was running when they were due.
 - **No extra processes.** A single process is enough. Any worker schedules, unblocks, and recovers the jobs of dead workers.
 
@@ -21,7 +23,7 @@ bin/rails db:migrate
 bundle exec steam_queue --threads 5
 ```
 
-The generator sets `config.active_job.queue_adapter = :steam_queue` in production.
+The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)).
 
 Each worker needs `threads + 1` database connections. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
 
@@ -44,13 +46,27 @@ production:
 
 With more than one process, a supervisor forks them, replaces the ones that die and returns their jobs to the queue right away. Workers accept `queues`, `threads` or `fibers`, `processes`, `polling_interval`, `shutdown_timeout`, `heartbeat_interval`, `alive_threshold` and `max_crashes`.
 
+### Latency
+
+Idle workers look for jobs every 0.1 s (`polling_interval`). To run them as soon as they're committed, enable `LISTEN`/`NOTIFY` in an initializer:
+
+```ruby
+SteamQueue.listen_notify = true
+```
+
+Each worker then keeps one more connection, outside the pool. Polling remains as a fallback and for scheduled jobs, so you can raise `polling_interval` if those can wait. Behind PgBouncer in transaction mode notifications don't arrive, and workers just poll.
+
+The notification is sent after the commit, as an extra query, because `NOTIFY` inside a transaction serializes commits across the server.
+
 ### Stopping
 
 `TERM` and `INT` wait for running jobs up to `--shutdown-timeout` (25 s) and then return them to the queue. See `steam_queue --help`.
 
 ## Transactions
 
-Active Job enqueues inside the current transaction unless a job sets `enqueue_after_transaction_commit = true`. Leave it unset to have the job committed with your data. An error while enqueueing raises.
+With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises.
+
+Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
 
 ## Concurrency limits
 
@@ -71,6 +87,61 @@ SteamQueue.set_limit("SyncJob/42", nil) # back to the jobs' limit
 ```
 
 Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs that already have a slot. `set_limit` locks the key until the transaction commits, so call it outside long ones.
+
+## Batches
+
+```ruby
+SteamQueue::Batch.enqueue(on_success: PublishImportJob.new(import), on_failure: AlertJob, metadata: { user: }) do
+  rows.each { |row| ImportRowJob.perform_later(row) }
+end
+```
+
+The batch and its jobs are committed together. For many jobs, `ActiveJob.perform_all_later` inside the block enqueues them with a single `INSERT`.
+
+- `on_failure` is enqueued the first time a job fails for good, without waiting for the rest.
+- `on_success` is enqueued when all the jobs finish and none failed. Discarded jobs don't count as failed.
+- `on_finish` is enqueued when all the jobs finish or fail.
+
+Callbacks are job classes, or instances to give them arguments and options. Both they and the jobs of the batch find it in `SteamQueue::Batch.current`, with its `metadata`, `total_jobs`, `pending_jobs`, `completed_jobs`, `failed_jobs`, `finished?`, `succeeded?` and `failed?`.
+
+Jobs enqueued by a job of the batch don't join it unless it adds them, which is also the way to fill a big batch little by little:
+
+```ruby
+class ImportJob < ApplicationJob
+  def perform(import)
+    import.rows.in_batches do |rows|
+      SteamQueue::Batch.current.add { ActiveJob.perform_all_later(rows.map { ImportRowJob.new(it) }) }
+    end
+  end
+end
+
+SteamQueue::Batch.enqueue(on_success: PublishImportJob.new(import)) { ImportJob.perform_later(import) }
+```
+
+Adding jobs to a batch that has finished raises `SteamQueue::Batch::AlreadyFinished`.
+
+`batch.retry!` enqueues its failed jobs again, as does `retry!` on one of them. The batch is then unfinished, and enqueues its callbacks again when it finishes.
+
+Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless they have failed jobs.
+
+## Continuations
+
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so they resume from there if the worker dies.
+
+Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed:
+
+```ruby
+step :rows do |step|
+  import.rows.find_each(start: step.cursor) do |row|
+    ActiveRecord::Base.transaction do
+      row.process!
+      step.advance! from: row.id
+    end
+  end
+end
+```
+
+Don't do this with other backends: an interruption would roll back the changes but not the cursor, and skip the item.
 
 ## Recurring jobs
 
@@ -94,11 +165,30 @@ Jobs run **at least once**, so they must be idempotent.
 
 - A job that raises, after its `retry_on`, stays in `SteamQueue::Job.failed` with its error. `job.retry!` enqueues it again.
 - If a worker dies, its jobs keep their slot and run again right away if it had a supervisor, or after 60 s without a heartbeat. A job that kills 3 workers is marked as failed.
-- Finished jobs are deleted.
+- Finished jobs are deleted, unless you [keep them](#history).
+- A job that advances its continuation starts again from zero crashes.
+
+## History
+
+```ruby
+SteamQueue.keep_finished_jobs_for = 7.days
+```
+
+Finished jobs are then moved to `SteamQueue::FinishedJob`, with their arguments, times, queue, key and batch, and deleted after that time by the workers. They have their own table, so the history doesn't slow the queue down as it grows.
+
+Each attempt of a job with `retry_on` is a row, with the same `active_job_id`. Failed jobs aren't moved: they stay in `SteamQueue::Job.failed` until they are retried or deleted.
+
+## Long transactions
+
+PostgreSQL can't clean up finished jobs while a transaction that started before is open, such as a report or a `pg_dump`. Jobs without a concurrency key barely notice it. Those with one slow down the longer it lasts, above all if they share a few busy keys.
 
 ## Ideas
 
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
+- Queue names with wildcards and priorities between queues. Today `queues` takes exact names or `*`, and their order doesn't matter: jobs run by their own `priority`.
+  - Wildcards: `mailers_*`, as in Solid Queue, and maybe exclusions (`-llm`), as in GoodJob.
+  - Priorities: in `[ critical, default, low ]`, run `default` only when `critical` is empty. This can starve the last ones, so weights are an alternative.
+  - Both need care with the query: today each claim is a single scan of a partial index.
 - Ractor workers, once Rails supports running applications in ractors.
 
 ## Development
@@ -108,3 +198,5 @@ createdb steam_queue_test
 bundle exec rake test             # DATABASE_URL to use another database, which is wiped
 STRESS=1000 bundle exec rake test # heavier stress test
 ```
+
+`benchmark/run.rb` compares it with Solid Queue and GoodJob, and `benchmark/backlog.rb` measures a queue with millions of jobs waiting.

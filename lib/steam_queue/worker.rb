@@ -6,6 +6,10 @@ module SteamQueue
     BATCH_SIZE = 500
     DEFAULT_THREADS = 5
     RECURRING_INTERVAL = 1
+    SETTLE_INTERVAL = 0.1
+    # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
+    # They wait for this many times what they took the last time, so they never take most of the time.
+    BACKOFF = 10
 
     attr_reader :process_id, :shutdown_timeout
     attr_writer :supervisor_pid
@@ -23,11 +27,12 @@ module SteamQueue
       @alive_threshold = alive_threshold
       @max_crashes = max_crashes
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = 0
+      @next_recurring = @next_settle = @next_admission = @next_full_claim = 0
 
       @instance_id = SecureRandom.uuid
       @wake = Thread::Queue.new
       @running = Concurrent::Map.new
+      @unsettled_batches = Concurrent::Map.new
       @pool = (fibers ? FiberPool : ThreadPool).new(fibers || threads || DEFAULT_THREADS) { @wake << true }
     end
 
@@ -38,6 +43,7 @@ module SteamQueue
       @pool.start
       SteamQueue.stopping = false
       register
+      listen if SteamQueue.listen_notify
 
       tick until @stopping || orphaned?
     ensure
@@ -62,6 +68,11 @@ module SteamQueue
     end
 
     private
+      def listen
+        @listener = Listener.new(@queues) { @wake << true }
+        @listener.start
+      end
+
       def orphaned?
         @supervisor_pid && ::Process.ppid != @supervisor_pid
       end
@@ -69,34 +80,65 @@ module SteamQueue
       def tick
         maintain if now >= @next_heartbeat
         enqueue_recurring if now >= @next_recurring
-        admitted = SteamQueue.silence { Job.admit(BATCH_SIZE) }
+        settle_batches if now >= @next_settle
+        admitted = admit
         claim
-        wait(@polling_interval) if admitted < BATCH_SIZE
+        wait(idle_time(admitted)) unless admitted == BATCH_SIZE
       rescue => error
         SteamQueue.report(error)
         wait(1)
       end
 
+      def idle_time(admitted)
+        times = [ @polling_interval ]
+        times << SETTLE_INTERVAL unless @unsettled_batches.empty?
+        times << (@next_admission - now).clamp(0, nil) unless admitted
+        times.min
+      end
+
+      # Returns nil if it's too soon
+      def admit
+        return if now < @next_admission
+
+        admitted, @next_admission = backing_off { Job.admit(BATCH_SIZE) }
+        admitted
+      end
+
+      # Continues after the last job it claimed, and starts over from time to time in case there are new ones before it
       def claim
         capacity = @pool.available
         return if capacity.zero?
 
+        if @last_claimed && now < @next_full_claim
+          jobs = SteamQueue.silence { Job.claim(@process_id, @queues, capacity, after: @last_claimed) }
+        else
+          jobs, @next_full_claim = backing_off { Job.claim(@process_id, @queues, capacity) }
+        end
+        start(jobs)
+
+        continued, @last_claimed = @last_claimed, jobs.size == capacity ? jobs.last.values_at(4, 0) : nil
+        claim if continued && !@last_claimed
+      end
+
+      def start(jobs)
         process_id = @process_id
-        SteamQueue.silence { Job.claim(process_id, @queues, capacity) }.each do |id, payload|
+        jobs.each do |id, payload, batch_id, batch_callback|
           @running[[ process_id, id ]] = true
-          @pool.post { perform(id, process_id, payload) }
+          @pool.post { perform(id, process_id, payload, batch_id, batch_callback) }
         end
       end
 
-      def perform(id, process_id, payload)
-        finish(id, process_id, execute(id, payload))
+      def perform(id, process_id, payload, batch_id, batch_callback)
+        error = execute { Execution.new(id, process_id, payload, batch_id, batch_callback).perform }
+        finish(id, process_id, error)
+        @unsettled_batches[batch_id] = true if batch_id && !batch_callback
       ensure
         @running.delete([ process_id, id ])
       end
 
       # Returns the error, if any, as text
-      def execute(id, payload)
-        ActiveJob::Base.execute(ActiveSupport::JSON.decode(payload).merge("provider_job_id" => id))
+      def execute
+        yield
         nil
       rescue Exception => error
         # PostgreSQL rejects invalid UTF-8 and null bytes
@@ -128,7 +170,30 @@ module SteamQueue
           register
         end
 
+        SteamQueue.silence do
+          Batch.sweep
+          FinishedJob.clear(SteamQueue.keep_finished_jobs_for.ago) if SteamQueue.keep_finished_jobs_for
+        end
+        reap
+      end
+
+      def reap
         nil while ProcessRecord.reap(@alive_threshold, @max_crashes)
+      rescue ActiveRecord::LockWaitTimeout => error
+        SteamQueue.report(error)
+      end
+
+      # In the main loop, so that the jobs that finish at about the same time share one query.
+      # If it fails the sweep does it.
+      def settle_batches
+        ids = @unsettled_batches.keys
+        return if ids.empty?
+
+        @next_settle = now + SETTLE_INTERVAL
+        ids.each { |id| @unsettled_batches.delete(id) }
+        skipped, next_settle = backing_off { Batch.settle(ids) }
+        @next_settle = [ @next_settle, next_settle ].max
+        skipped.each { |id| @unsettled_batches[id] = true }
       end
 
       # Claims that committed but whose response never arrived, e.g. because the connection dropped
@@ -149,6 +214,7 @@ module SteamQueue
 
       def shutdown
         SteamQueue.stopping = true
+        @listener&.stop
         @pool.close
         return if drained? && release
 
@@ -173,6 +239,12 @@ module SteamQueue
       end
 
       def release
+        begin
+          settle_batches
+        rescue => error
+          SteamQueue.report(error)
+        end
+
         ProcessRecord.release(@process_id)
         true
       end
@@ -180,6 +252,13 @@ module SteamQueue
       def wait(timeout)
         @wake.pop(timeout: timeout)
         @wake.clear
+      end
+
+      # Returns the result and when to do it again
+      def backing_off
+        started = now
+        result = SteamQueue.silence { yield }
+        [ result, now + (now - started) * BACKOFF ]
       end
 
       def now

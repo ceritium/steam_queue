@@ -2,11 +2,13 @@
 #
 #   PGHOST=... BUNDLE_GEMFILE=benchmark/Gemfile bundle exec ruby benchmark/run.rb
 #
-# REPETITIONS (3), SCALE (1) multiplies the number of jobs, ONLY filters scenarios by name.
+# REPETITIONS (3), SCALE (1) multiplies the number of jobs, ONLY filters scenarios by name,
+# SYSTEMS chooses them.
+# PAUSE seconds between runs, for laptops that throttle when they get hot.
 require "json"
 require "open3"
 
-SYSTEMS = %w[ steam_queue solid_queue good_job good_job_skiplocked ]
+SYSTEMS = ENV.fetch("SYSTEMS", "steam_queue steam_queue_listen solid_queue good_job good_job_skiplocked").split
 repetitions = Integer(ENV.fetch("REPETITIONS", 3))
 
 SYSTEMS.each { |system| system("createdb", "benchmark_#{system}", err: File::NULL) }
@@ -14,6 +16,7 @@ SYSTEMS.each { |system| system("createdb", "benchmark_#{system}", err: File::NUL
 results = Hash.new { |hash, key| hash[key] = [] }
 repetitions.times do |repetition|
   SYSTEMS.rotate(repetition).each do |system|
+    sleep Integer(ENV.fetch("PAUSE", 0))
     env = { "SYSTEM" => system, "DATABASE_URL" => "postgresql:///benchmark_#{system}", "RAILS_ENV" => "production", "SECRET_KEY_BASE" => "x" * 40 }
     output, error, status = Open3.capture3(env, RbConfig.ruby, "#{__dir__}/scenarios.rb")
     warn "#{repetition + 1}/#{repetitions} #{system}: #{status.success? ? "ok" : error.lines.first(8).join}"

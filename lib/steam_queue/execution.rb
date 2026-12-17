@@ -1,0 +1,83 @@
+module SteamQueue
+  # A job being run by a worker
+  class Execution
+    # Raised inside a job that was given to another worker. Not a StandardError, so that the job doesn't rescue it.
+    class Lost < Exception; end
+
+    PROGRESS_INTERVAL = 5
+
+    attr_reader :id, :process_id, :batch_id, :batch_callback
+
+    def self.current
+      ActiveSupport::IsolatedExecutionState[:steam_queue_execution]
+    end
+
+    def initialize(id, process_id, payload, batch_id = nil, batch_callback = false)
+      @id = id
+      @process_id = process_id
+      @data = ActiveSupport::JSON.decode(payload)
+      @batch_id = batch_id
+      @batch_callback = batch_callback
+      @initial = @committed = @written = @data["continuation"] || {}
+      @written_at = now
+    end
+
+    def perform
+      ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = self
+      ActiveJob::Base.execute(@data.merge("provider_job_id" => id))
+    ensure
+      ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = nil
+    end
+
+    def of?(active_job)
+      active_job.job_id == @data["job_id"]
+    end
+
+    # Saves the progress of a continuable job, so that it isn't lost if the worker dies.
+    # Inside a transaction it's always saved, and so committed together with the job's own changes.
+    def checkpoint(active_job)
+      progress = active_job.continuation.to_h
+      @rolled_back = false
+      return if progress == @written
+
+      transaction = Job.current_transaction
+      return unless transaction.open? || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
+
+      write(progress, active_job.resumptions)
+      transaction.after_commit { @committed = progress }
+      transaction.after_rollback do
+        @written = @committed
+        @rolled_back = true
+      end
+    end
+
+    # What the job has in memory, unless it was rolled back
+    def progress_to_resume(data)
+      @rolled_back ? data.merge("continuation" => @committed) : data
+    end
+
+    def advanced?
+      !@rolled_back || @committed != @initial
+    end
+
+    private
+      # A job that advances isn't the one crashing its workers
+      def write(progress, resumptions)
+        data = @data.merge("continuation" => progress, "resumptions" => resumptions)
+        # See steam_queue_finish for the "+ 0"
+        updated = Job.where(id: id, process_id: process_id).where("state + 0 = ?", Job.states[:running]).update_all(payload: data, crashes: 0)
+        raise Lost, "Job #{id} was given to another worker" if updated.zero?
+
+        @written = progress
+        @written_at = now
+      end
+
+      def completed(progress)
+        progress.fetch("completed", [])
+      end
+
+      def now
+        ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+      end
+  end
+end

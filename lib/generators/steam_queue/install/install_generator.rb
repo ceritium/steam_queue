@@ -13,7 +13,11 @@ module SteamQueue
       end
 
       def configure_adapter
-        environment "config.active_job.queue_adapter = :steam_queue", env: "production"
+        environment <<~RUBY, env: "production"
+          config.active_job.queue_adapter = :steam_queue
+          # Jobs are committed with the transaction that enqueues them
+          config.active_job.enqueue_after_transaction_commit = false
+        RUBY
       end
     end
   end

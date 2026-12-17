@@ -1,0 +1,158 @@
+require "test_helper"
+require "active_job/continuable"
+
+class ContinuationTest < SteamQueue::TestCase
+  class ContinuableJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+    cattr_accessor :hook
+    private def hook!(item) = hook&.call(item)
+  end
+
+  class StepsJob < ContinuableJob
+    def perform(items)
+      step(:first) { Event.create!(name: "first") }
+      step(:items, start: 0) do |step|
+        (step.cursor...items).each do |item|
+          Event.create!(name: item.to_s)
+          hook!(item)
+          step.advance!
+        end
+      end
+      step(:last) { Event.create!(name: "last") }
+    end
+  end
+
+  class TransactionalJob < ContinuableJob
+    def perform(items)
+      step(:items, start: 0) do |step|
+        (step.cursor...items).each do |item|
+          Event.transaction do
+            Event.create!(name: item.to_s)
+            step.advance!
+            hook!(item)
+          end
+        end
+      end
+    end
+  end
+
+  setup { ContinuableJob.hook = nil }
+
+  def fork_worker(**options)
+    ActiveRecord::Base.connection_handler.clear_all_connections!
+    fork do
+      $stderr.reopen(File::NULL)
+      SteamQueue::Worker.new(polling_interval: 0.02, **options).run
+    ensure
+      exit!
+    end
+  end
+
+  def release_dead_processes
+    SteamQueue::ProcessRecord.ids.each { |id| SteamQueue::ProcessRecord.release(id, crashed: true, max_crashes: 3) }
+  end
+
+  test "a stopping worker interrupts the job, and another one resumes it" do
+    reached = Thread::Queue.new
+    ContinuableJob.hook = ->(item) { reached << item; sleep 0.02 }
+    StepsJob.perform_later(50)
+    with_worker { reached.pop }
+    assert Event.count < 50
+    assert_equal 1, Job.count
+
+    drain
+    assert_equal [ "first", *0...50, "last" ].map(&:to_s), Event.names
+  end
+
+  test "a job that's interrupted stays in its batch" do
+    reached = Thread::Queue.new
+    ContinuableJob.hook = ->(item) { reached << item; sleep 0.02 }
+    batch = SteamQueue::Batch.enqueue(on_success: RecordJob.new("success")) { StepsJob.perform_later(20) }
+    with_worker { reached.pop }
+    assert_not batch.reload.finished?
+    drain
+    assert_equal [ "last", "success" ], Event.names.last(2)
+    assert_equal 1, batch.reload.total_jobs
+  end
+
+  test "a job whose worker is killed resumes from the last completed step" do
+    ContinuableJob.hook = ->(item) { ::Process.kill(:KILL, ::Process.pid) if item == 3 }
+    StepsJob.perform_later(5)
+    ::Process.wait(fork_worker)
+    release_dead_processes
+    assert_equal [ "ready", 1 ], Job.pick(:state, :crashes)
+
+    ContinuableJob.hook = nil
+    drain
+    assert_equal [ "first", *0..3, *0..4, "last" ].map(&:to_s), Event.names
+  end
+
+  test "changes committed with the cursor are applied exactly once despite kill -9" do
+    ContinuableJob.hook = ->(_) { sleep 0.002 }
+    TransactionalJob.perform_later(300)
+    kills = 0
+    until Job.none?
+      pid = fork_worker(threads: 1)
+      sleep 0.15 + rand / 10
+      ::Process.kill(:KILL, pid)
+      ::Process.wait(pid)
+      release_dead_processes
+      kills += 1
+      raise "Too many kills" if kills > 100
+    end
+    assert_operator kills, :>, 1
+    assert_equal (0...300).map(&:to_s), Event.names
+  end
+
+  test "an interruption inside a transaction resumes from what was committed" do
+    reached = Thread::Queue.new
+    ContinuableJob.hook = ->(item) { reached << item; sleep 0.02 }
+    TransactionalJob.perform_later(30)
+    with_worker { reached.pop }
+    assert_equal 1, Job.count
+    drain
+    assert_equal (0...30).map(&:to_s), Event.names
+  end
+
+  test "an error that rolls back the cursor resumes from what was committed" do
+    failures = [ 3 ]
+    ContinuableJob.hook = ->(item) { raise "boom" if failures.delete(item) }
+    TransactionalJob.perform_later(6)
+    drain
+    assert_equal (0...6).map(&:to_s), Event.names
+  end
+
+  test "an error that always rolls back the cursor fails the job with its progress" do
+    ContinuableJob.hook = ->(item) { raise "boom" if item == 3 }
+    TransactionalJob.perform_later(6)
+    with_worker { wait_until { Job.failed.any? } }
+    assert_match(/boom/, Job.sole.error)
+
+    ContinuableJob.hook = nil
+    Job.sole.retry!
+    drain
+    assert_equal (0...6).map(&:to_s), Event.names
+  end
+
+  test "a job given to another worker stops at its next checkpoint" do
+    ContinuableJob.hook = ->(item) { Thread.new { Job.update_all(process_id: 0) }.join if item == 2 }
+    StepsJob.perform_later(3)
+    with_worker { wait_until { Event.count == 4 }; sleep 0.1 }
+    assert_not_includes Event.names, "last"
+  end
+
+  test "advancing resets the count of crashes" do
+    StepsJob.perform_later(1)
+    Job.update_all(crashes: 2)
+    seen = nil
+    ContinuableJob.hook = ->(_) { seen = Job.pick(:crashes) }
+    drain
+    assert_equal 0, seen
+  end
+
+  test "works outside a worker" do
+    StepsJob.perform_now(2)
+    assert_equal [ "first", "0", "1", "last" ], Event.names
+  end
+end

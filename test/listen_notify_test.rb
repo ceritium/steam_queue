@@ -1,0 +1,91 @@
+require "test_helper"
+
+class ListenNotifyTest < SteamQueue::TestCase
+  setup { SteamQueue.listen_notify = true }
+  teardown { SteamQueue.listen_notify = false }
+
+  # The queues notified while the block runs
+  def notifications
+    ActiveRecord::Base.connection_pool.checkout.then do |connection|
+      connection.execute("LISTEN steam_queue")
+      Thread.new { yield }.join
+      queues = []
+      nil while connection.raw_connection.wait_for_notify(0.2) { |_, _, queue| queues << queue }
+      queues
+    ensure
+      connection.execute("UNLISTEN *")
+      ActiveRecord::Base.connection_pool.checkin(connection)
+    end
+  end
+
+  def assert_runs_soon(name)
+    started = Time.now
+    wait_until { Event.exists?(name: name) }
+    assert_operator Time.now - started, :<, 1
+  end
+
+  def listener_pids
+    ActiveRecord::Base.with_connection do |connection|
+      connection.uncached { connection.select_values("SELECT pid FROM pg_stat_activity WHERE query IN ('LISTEN steam_queue', 'SELECT 1')") }
+    end
+  end
+
+  test "notifies once per queue when the transaction is committed" do
+    queues = notifications do
+      ActiveRecord::Base.transaction do
+        3.times { RecordJob.perform_later("a") }
+        ActiveRecord::Base.transaction(requires_new: true) { RecordJob.set(queue: "low").perform_later("a") }
+        assert_empty notifications { }
+      end
+    end
+    assert_equal %w[ default low ], queues.sort
+  end
+
+  test "notifies right away without a transaction" do
+    assert_equal %w[ default default ], notifications { 2.times { RecordJob.perform_later("a") } }
+  end
+
+  test "doesn't notify jobs that can't run yet, rolled back, or with the option disabled" do
+    assert_empty(notifications do
+      RecordJob.set(wait: 1.hour).perform_later("a")
+      ActiveRecord::Base.transaction { RecordJob.perform_later("a") and raise ActiveRecord::Rollback }
+      SteamQueue.listen_notify = false
+      RecordJob.perform_later("a")
+    end)
+  end
+
+  test "a failed notification doesn't make enqueueing fail" do
+    call = SteamQueue::Functions.method(:call)
+    SteamQueue::Functions.singleton_class.silence_redefinition_of_method(:call)
+    SteamQueue::Functions.define_singleton_method(:call) { |*| raise ActiveRecord::ConnectionFailed }
+    assert RecordJob.perform_later("a").successfully_enqueued?
+  ensure
+    SteamQueue::Functions.singleton_class.silence_redefinition_of_method(:call)
+    SteamQueue::Functions.define_singleton_method(:call, call)
+  end
+
+  { threads: 2, fibers: 2 }.each do |pool, size|
+    test "wakes up the worker, also after losing the connection, with #{pool}" do
+      with_worker(pool => size, queues: "default", polling_interval: 30) do
+        wait_until { listener_pids.any? }
+        sleep 0.2
+        RecordJob.perform_later("a")
+        assert_runs_soon "a"
+        LimitedJob.perform_later("limited")
+        assert_runs_soon "limited"
+
+        lost = listener_pids
+        SteamQueue::Functions.call("pg_terminate_backend(?)", lost.first)
+        wait_until { (listener_pids - lost).any? }
+        sleep 0.2
+        RecordJob.perform_later("b")
+        assert_runs_soon "b"
+
+        RecordJob.set(queue: "other").perform_later("c")
+        sleep 0.3
+        assert_equal %w[ ready ], states
+      end
+      assert_empty listener_pids
+    end
+  end
+end
