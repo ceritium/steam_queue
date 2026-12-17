@@ -1,0 +1,6 @@
+class UpgradeSteamQueueTo4 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    change_table_comment :steam_queue_jobs, from: "SteamQueue 3", to: "SteamQueue 4"
+    reversible { |direction| direction.up { SteamQueue::Functions.install } }
+  end
+end

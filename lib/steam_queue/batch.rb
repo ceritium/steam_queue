@@ -72,7 +72,7 @@ module SteamQueue
       def sweep
         unsettled.ids.each do |id|
           settle([ id ])
-        rescue => error
+        rescue *ERRORS => error
           SteamQueue.report(error)
         end
 

@@ -63,21 +63,38 @@ class ConcurrencyTest < SteamQueue::TestCase
 
   test "set_limit applies to a key that has no jobs yet" do
     SteamQueue.set_limit(KEY, 0)
-    SteamQueue::ProcessRecord.reap(60)
+    Job.sweep_keys
     enqueue 1
     assert_equal %w[ blocked ], states
   end
 
   test "idle keys are deleted, unless they're in use" do
     enqueue 0
-    SteamQueue::ProcessRecord.reap(60)
+    Job.sweep_keys
     SteamQueue.set_limit(KEY, 1)
     assert_equal %w[ ready ], states
 
     SteamQueue.set_limit(KEY, nil)
     Job.delete_all
-    SteamQueue::ProcessRecord.reap(60)
+    Job.sweep_keys
     assert_equal 0, ActiveRecord::Base.with_connection { |c| c.select_value("SELECT count(*) FROM steam_queue_keys") }
+  end
+
+  test "keys are swept a few at a time" do
+    %w[ a b c d e ].each { |key| LimitedJob.perform_later(key) }
+    Job.admit(10)
+    Job.where(id: [ 1, 3, 4 ]).delete_all
+    keys = -> { ActiveRecord::Base.with_connection { |c| c.select_values("SELECT key FROM steam_queue_keys ORDER BY key") } }
+    assert_equal "LimitedJob/b", last = Job.sweep_keys("", 2)
+    assert_equal 4, keys.call.size
+    assert_equal "LimitedJob/d", last = Job.sweep_keys(last, 2)
+    assert_nil Job.sweep_keys(last, 2)
+    assert_equal %w[ LimitedJob/b LimitedJob/e ], keys.call
+  end
+
+  test "a worker sweeps all the keys in a round" do
+    ActiveRecord::Base.with_connection { |c| c.execute("INSERT INTO steam_queue_keys (key, job_limit) SELECT 'idle/' || n, 1 FROM generate_series(1, 3500) n") }
+    with_worker { wait_until { ActiveRecord::Base.with_connection { |c| c.select_value("SELECT count(*) FROM steam_queue_keys") }.zero? } }
   end
 
   test "a job holding a slot can't be destroyed" do
@@ -108,7 +125,7 @@ class ConcurrencyTest < SteamQueue::TestCase
   test "a slot isn't lost if its job is deleted with SQL" do
     enqueue 1, 1
     Job.where(id: 1).delete_all
-    SteamQueue::ProcessRecord.reap(60)
+    Job.sweep_keys
     assert_equal %w[ ready ], states
   end
 
@@ -152,7 +169,7 @@ class ConcurrencyTest < SteamQueue::TestCase
       Job.lock.find(3)
       assert_equal 0, Thread.new { Job.finish(1, @process_id) }.value
     end
-    SteamQueue::ProcessRecord.reap(60)
+    Job.sweep_keys
     assert_equal %w[ running ready ], states
   end
 

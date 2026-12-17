@@ -32,6 +32,11 @@ module SteamQueue
         Functions.call("steam_queue_admit(?)", batch_size)
       end
 
+      # The next ones after the given key. Returns the last one, or nil if there are no more.
+      def sweep_keys(after = "", size = 1000)
+        Functions.call("steam_queue_sweep_keys(?, ?)", after, size)
+      end
+
       # From the first queues, and from the next ones if there aren't enough. Those grouped in an array are mixed by priority.
       # If given, after has the [ priority, id ] of the last job claimed from each queue, and the queues without one are
       # skipped. The jobs with the ids in granted are claimed even if they're before it.

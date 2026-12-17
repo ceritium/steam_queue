@@ -46,7 +46,7 @@ module SteamQueue
       @unsynced = @unsynced.reject do |task|
         sync_task(task, now)
         true
-      rescue => error
+      rescue *ERRORS => error
         SteamQueue.report(error)
         false
       end
@@ -61,7 +61,7 @@ module SteamQueue
 
       SteamQueue.silence { due.pluck(:key) }.each do |key|
         enqueue(key)
-      rescue => error
+      rescue *ERRORS => error
         SteamQueue.report(error)
       end
     end

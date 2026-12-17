@@ -30,6 +30,9 @@ module SteamQueue
   autoload :Worker, "steam_queue/worker"
   autoload :CLI, "steam_queue/cli"
 
+  # What the code of the app can raise by mistake, e.g. a method that isn't implemented. A worker goes on after any of them.
+  ERRORS = [ StandardError, ScriptError, SystemStackError ]
+
   class << self
     attr_accessor :stopping
 

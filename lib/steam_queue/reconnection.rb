@@ -4,9 +4,15 @@ module SteamQueue
   module Reconnection
     def reset_transaction(restore: false)
       previous = @transaction_manager
+      begun = previous.instance_variable_get(:@stack).select(&:materialized?) if restore && previous
       super
     rescue StandardError
-      @transaction_manager = previous if restore && previous&.restorable?
+      if begun && previous.restorable?
+        @transaction_manager = previous
+        # Those whose BEGIN failed, so that it's sent again
+        as_begun = ActiveRecord::ConnectionAdapters::Transaction.instance_method(:materialize!)
+        begun.reject(&:materialized?).each { |transaction| as_begun.bind_call(transaction) }
+      end
       raise
     end
   end

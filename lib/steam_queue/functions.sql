@@ -257,13 +257,13 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
   FROM steam_queue_keys WHERE key = k
 $$;
 
--- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, deletes idle keys.
+-- Releases the jobs of one dead process, as steam_queue_release.
 -- The threshold is for the workers with version 2, which don't say theirs. Their column is read through JSON because it
 -- doesn't exist if the migration is rolled back.
 -- Before PostgreSQL 18, a scan that can't be avoided seems so expensive with enable_seqscan = off that the query is compiled.
 CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql
   SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
-DECLARE p bigint; ks text[]; failed bigint[];
+DECLARE p bigint;
 BEGIN
   -- At random, in case there's one whose jobs are locked
   SELECT id INTO p FROM steam_queue_processes process
@@ -272,20 +272,25 @@ BEGIN
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
   END IF;
-  IF p IS NOT NULL THEN failed := steam_queue_release(p, true, keep); END IF;
-  IF failed IS NOT NULL THEN RETURN failed; END IF;
+  RETURN CASE WHEN p IS NOT NULL THEN steam_queue_release(p, true, keep) END;
+END $$;
 
+-- Deletes the idle keys among the next ones, and fills those that were left without their jobs: the ones deleted with SQL
+-- don't hand their slot over, and the ones that were being changed didn't get it. Returns the last key it looked at, or NULL
+-- if there are no more.
+CREATE OR REPLACE FUNCTION steam_queue_sweep_keys(after text, size int) RETURNS text LANGUAGE plpgsql
+  SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
+DECLARE ks text[] := ARRAY(SELECT key FROM steam_queue_keys WHERE key > after ORDER BY key LIMIT size); idle text[];
+BEGIN
   -- Checked again once locked: a job may have been admitted after the first snapshot.
-  SELECT array_agg(key) INTO ks FROM (
-    SELECT key FROM steam_queue_keys k WHERE limit_override IS NULL AND NOT EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE slots OR blocked)
-    LIMIT 1000 FOR UPDATE SKIP LOCKED) idle;
-  DELETE FROM steam_queue_keys k WHERE key = ANY(ks) AND limit_override IS NULL AND NOT EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE slots OR blocked);
+  idle := ARRAY(SELECT key FROM steam_queue_keys k WHERE key = ANY(ks) AND limit_override IS NULL
+    AND NOT EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE slots OR blocked) FOR UPDATE SKIP LOCKED);
+  DELETE FROM steam_queue_keys k WHERE key = ANY(idle) AND limit_override IS NULL AND NOT EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE slots OR blocked);
 
-  -- Jobs deleted with SQL don't hand their slot over, and the ones that were being changed didn't get it
   PERFORM steam_queue_fill(key, true) FROM (
-    SELECT key FROM steam_queue_keys k WHERE coalesce(limit_override, job_limit) > 0 AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked AND (recount OR NOT slots))
-    LIMIT 1000 FOR UPDATE SKIP LOCKED) stuck;
-  RETURN NULL;
+    SELECT key FROM steam_queue_keys k WHERE key = ANY(ks) AND coalesce(limit_override, job_limit) > 0
+      AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked AND (recount OR NOT slots)) FOR UPDATE SKIP LOCKED) stuck;
+  RETURN ks[size];
 END $$;
 
 CREATE OR REPLACE FUNCTION steam_queue_set_limit(k text, n int) RETURNS void LANGUAGE plpgsql AS $$

@@ -37,7 +37,7 @@ module SteamQueue
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = @next_settle = @next_admission = @next_full_claim = 0
+      @next_recurring = @next_settle = @next_admission = @next_full_claim = @next_sweep = 0
 
       @instance_id = SecureRandom.uuid
       @wake = Thread::Queue.new
@@ -125,7 +125,8 @@ module SteamQueue
         @watchdog = Thread.new do
           loop do
             sleep @heartbeat_interval
-            ProcessRecord.heartbeat_outside_pool(@process_id) if now - @last_heartbeat > @heartbeat_interval * 1.5
+            # Not if they're failing: the jobs of a worker that can't do anything are for the others
+            ProcessRecord.heartbeat_outside_pool(@process_id) if now - @next_heartbeat > @heartbeat_interval / 2.0
           rescue => error
             SteamQueue.report(error)
           end
@@ -155,24 +156,37 @@ module SteamQueue
         attempt { settle_batches } if now >= @next_settle
         admitted = attempt { admit }
         attempt { claim }
+        attempt { sweep_keys } if now >= @next_sweep
 
         if @failed then wait(1)
         elsif admitted != BATCH_SIZE then wait(idle_time(admitted))
         end
       end
 
-      def attempt
-        yield
-      rescue => error
+      def attempt(&)
+        renewing_connection(&)
+      rescue *ERRORS => error
         @failed = true
         SteamQueue.report(error)
         nil
+      end
+
+      # After an error the next try has another connection. This one can be read-only, if it was opened during a failover, or
+      # have the settings that a job left behind, and it would fail forever.
+      def renewing_connection
+        Record.connection_pool.with_connection do |connection|
+          yield
+        rescue ActiveRecord::StatementInvalid
+          connection.disconnect!
+          raise
+        end
       end
 
       def idle_time(admitted)
         times = [ @polling_interval ]
         times << SETTLE_INTERVAL unless @unsettled_batches.empty?
         times << (@next_admission - now).clamp(0, nil) unless admitted
+        times << (@next_sweep - now).clamp(0, nil)
         times << (@next_full_claim - now).clamp(0, nil) if @partial_claim
         times.min
       end
@@ -231,6 +245,7 @@ module SteamQueue
       end
 
       def execute
+        pid = ::Process.pid
         begin
           execution = yield
           execution.perform
@@ -238,6 +253,9 @@ module SteamQueue
         rescue Exception => error
           outcome = :failed
         end
+
+        # The child of a job that called fork without a block, which would finish the job of its parent
+        ::Process.exit!(error.is_a?(SystemExit) ? error.status : error.nil?) if ::Process.pid != pid
 
         left_open = OpenTransactions.discard || execution&.left_open
         outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
@@ -261,7 +279,7 @@ module SteamQueue
         begin
           return if @abandoned || !@running[[ process_id, id ]].equal?(token)
 
-          granted = Job.finish(id, process_id, outcome, error && describe(error), retries:)
+          granted = renewing_connection { Job.finish(id, process_id, outcome, error && describe(error), retries:) }
           @granted << granted if granted&.positive?
           # As jobs are run, so that the connections it uses are given back
           ActiveJob::Callbacks.run_callbacks(:execute) { SteamQueue.failed(id, error) } if granted && outcome == :failed
@@ -302,6 +320,12 @@ module SteamQueue
         nil while ProcessRecord.reap(@alive_threshold)
       end
 
+      # A few keys each time, however many there are, and the next round after a heartbeat
+      def sweep_keys
+        @last_swept = backing_off(->(time) { @next_sweep = time }) { Job.sweep_keys(@last_swept || "") }
+        @next_sweep = now + @heartbeat_interval unless @last_swept
+      end
+
       # In the main loop, so that the jobs that finish at about the same time share one query.
       # If it fails the sweep does it.
       def settle_batches
@@ -314,10 +338,12 @@ module SteamQueue
         skipped.each { |id| @unsettled_batches[id] = true }
       end
 
-      # Claims that committed but whose response never arrived, e.g. because the connection dropped
+      # Claims that committed but whose response never arrived, e.g. because the connection dropped. Only those made before the
+      # heartbeat, as the server can run this query late, if its connection dropped too.
       def release_lost_claims
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
-        lost = Job.running.where(process_id: @process_id).where.not(id: running_ids).lock("FOR UPDATE SKIP LOCKED")
+        lost = Job.running.where(process_id: @process_id).where.not(id: running_ids)
+          .where("started_at < (SELECT last_heartbeat_at FROM steam_queue_processes WHERE id = process_id)").lock("FOR UPDATE SKIP LOCKED")
         Job.where(id: lost.select(:id)).update_all(state: :ready, process_id: nil)
       end
 
@@ -350,7 +376,7 @@ module SteamQueue
           return false if now >= deadline
 
           begin
-            ProcessRecord.heartbeat(@process_id)
+            renewing_connection { ProcessRecord.heartbeat(@process_id) }
           rescue => error
             SteamQueue.report(error)
           end

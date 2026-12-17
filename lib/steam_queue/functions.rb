@@ -4,7 +4,7 @@ module SteamQueue
   module Functions
     class Outdated < StandardError; end
 
-    VERSION = 3
+    VERSION = 4
     SQL = File.read(File.expand_path("functions.sql", __dir__))
 
     class << self

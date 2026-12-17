@@ -517,6 +517,85 @@ class LostJobsTest < SteamQueue::TestCase
     ActiveRecord::Base.release_connection
   end
 
+  test "a transaction isn't forgotten if the connection drops again while it begins" do
+    connection = Event.lease_connection
+    Event.transaction do
+      connection.materialize_transactions
+      drops = 1
+      connection.define_singleton_method(:begin_db_transaction) do
+        raise ActiveRecord::ConnectionFailed if (drops -= 1) >= 0
+        super()
+      end
+      connection.reconnect!(restore_transactions: true)
+      assert_equal(-1, drops)
+      RecordJob.perform_later("a")
+      raise ActiveRecord::Rollback
+    end
+    assert_equal 0, Job.count
+  ensure
+    connection.singleton_class.remove_method(:begin_db_transaction)
+    ActiveRecord::Base.release_connection
+  end
+
+  class SettingJob < ApplicationJob
+    def perform(sql) = ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
+  end
+
+  test "a worker gets over the settings that a job leaves in its connection" do
+    [ "SET default_transaction_read_only = on", "SET search_path TO reports" ].each { |sql| SettingJob.perform_later(sql) }
+    2.times { RecordJob.perform_later("a") }
+    drain(threads: 1)
+    assert_equal %w[ succeeded ] * 4, SteamQueue::ExecutionRecord.pluck(:outcome)
+  end
+
+  test "a worker gets over its own connection being read-only" do
+    broken = false
+    break_connection = -> { broken ||= ActiveRecord::Base.lease_connection.execute("SET default_transaction_read_only = on") }
+    stub(SteamQueue::Batch, :sweep, break_connection) do
+      with_worker(heartbeat_interval: 0.1) do
+        wait_until { broken }
+        RecordJob.perform_later("a")
+        wait_until { Event.any? }
+      end
+    end
+  end
+
+  class AbstractJob < ApplicationJob
+    before_enqueue { raise NotImplementedError }
+    def perform = nil
+  end
+
+  test "a job that can't be enqueued because of a mistake in its code doesn't stop the worker" do
+    SteamQueue::Batch.enqueue(on_finish: AbstractJob) { RecordJob.perform_later("a") }
+    with_worker(heartbeat_interval: 0.1, recurring: { task: { class: "LostJobsTest::AbstractJob", schedule: "every hour" } }) do
+      wait_until { Record.any? }
+      Record.update_all("next_run_at = now()")
+      sleep 1.2
+      RecordJob.perform_later("b")
+      wait_until { Event.count == 2 }
+    end
+  end
+
+  class ForkJob < ApplicationJob
+    def perform
+      pid = fork or return
+      Process.wait(pid)
+      sleep 0.2
+      Event.create!(name: "parent")
+    end
+  end
+
+  test "the child of a job that forks doesn't finish the job" do
+    ForkJob.perform_later
+    ActiveRecord::Base.connection_handler.clear_all_connections!
+    worker = fork { SteamQueue::Worker.new.run }
+    wait_until { SteamQueue::ExecutionRecord.any? }
+    assert_equal %w[ parent ], Event.names
+    assert_equal %w[ succeeded ], SteamQueue::ExecutionRecord.pluck(:outcome)
+  ensure
+    Process.kill(:KILL, worker) && Process.wait(worker)
+  end
+
   class RescuedTimeoutJob < ApplicationJob
     def perform(manually)
       Event.with_connection do |connection|
