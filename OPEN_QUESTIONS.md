@@ -10,14 +10,14 @@ Decisions made without discussing them, and doubts to settle before a first rele
 4. **Nested batches are independent.** Should a batch be able to wait for another one?
 5. **No way to cancel a batch.** Neither Solid Queue nor GoodJob has it, but it's the natural thing to do from `on_failure`.
 6. **Adding jobs locks the batch until the commit**, because of `total_jobs`. Many parallel jobs adding to the same batch inside long transactions would wait for each other.
-7. **Jobs of another adapter inside the block are ignored** without any warning.
+7. **Jobs of another adapter inside the block are ignored** without any warning. In tests, with the `:test` adapter, the batch finishes at once and `Batch.current` is nil.
 
 ## Continuations
 
 8. **The progress is saved every 5 s** outside transactions. Should it be configurable, or per job?
 9. **`resume_options` waits 5 s by default** in Rails, also when a deploy interrupts the job. The job also gives up its concurrency slot meanwhile. Should an interrupted job go back to the queue at once, keeping its slot?
 10. **Advancing the cursor inside a transaction** is only safe with this backend. Is it a feature to promote, or a trap for whoever switches to another one?
-11. **Private API of Rails.** Saving the progress overrides `checkpoint!` and `resume_job`, both undocumented. Better to propose a public hook to Rails?
+11. **Private API of Rails.** Saving the progress overrides `checkpoint!` and `resume_job`, both undocumented, and the check of Active Record that forbids advancing inside a transaction. Better to propose a public hook to Rails?
 12. **A job that another worker took over** stops with an exception that also runs its `after_discard` blocks, although the job isn't discarded.
 
 ## Transactions
@@ -37,3 +37,5 @@ Decisions made without discussing them, and doubts to settle before a first rele
 22. **Keys are limited to 512 characters and queues to 255.** Longer ones raise when enqueueing. Should long keys be hashed instead?
 23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Workers warn about it. Should they refuse to start?
 24. **A host that vanishes** halfway through a transaction that locks a key holds its jobs, though not those of other keys, until PostgreSQL notices: 2 hours by default (`tcp_keepalives_idle`). Workers also wait for the system's timeout if the database's host vanishes. Should the README recommend shorter ones?
+25. **A bug in Rails loses the open transaction** if the connection drops twice in a row while it reconnects: its queries are then committed one by one. `lib/steam_queue/reconnection.rb` fixes it for the whole app. Report it to Rails?
+26. **Each worker looks at all the keys in each heartbeat**, for those that are idle or were left without their jobs. With 100,000 keys in use that's 2.5 s every 10 s in which it doesn't claim jobs. Should only one worker do it, or a part each time?

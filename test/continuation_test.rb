@@ -219,4 +219,19 @@ class ContinuationTest < SteamQueue::TestCase
     StepsJob.perform_now(2)
     assert_equal [ "first", "0", "1", "last" ], Event.names
   end
+
+  test "a job that advances inside transactions can be tested without a worker, but isn't resumed" do
+    assert_raises(ActiveJob::Continuation::CheckpointError) { TransactionalJob.perform_now(2) }
+    TransactionalJob.queue_adapter = :test
+    TransactionalJob.perform_now(2)
+    assert_equal %w[ 0 1 ], Event.names
+
+    ContinuableJob.hook = ->(item) { raise "boom" if item == 3 }
+    Event.delete_all
+    assert_raises(RuntimeError) { TransactionalJob.perform_now(5) }
+    assert_equal %w[ 0 1 2 ], Event.names
+    assert_empty TransactionalJob.queue_adapter.enqueued_jobs
+  ensure
+    TransactionalJob.queue_adapter = :steam_queue
+  end
 end

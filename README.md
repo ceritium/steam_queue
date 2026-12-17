@@ -25,11 +25,19 @@ bin/rails db:migrate
 bundle exec steam_queue --threads 5
 ```
 
-The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)).
-
-`config/queue.yml` and `config/recurring.yml` have the same names as Solid Queue's, which new Rails apps come with, but other options. Delete or adapt them.
+The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)). Set the adapter in development too if you use batches or continuations, which need it. `table_name_prefix` and `table_name_suffix` aren't supported.
 
 Each worker needs `threads + 1` database connections, and Rails gives 5 by default: set `max_connections` in `config/database.yml`. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
+
+### Coming from Solid Queue
+
+New Rails apps come with it. Once its jobs have finished, remove:
+
+- The gem, `config.solid_queue` and `bin/jobs`.
+- `plugin :solid_queue` in `config/puma.rb` and `SOLID_QUEUE_IN_PUMA` in `config/deploy.yml`. Otherwise it also enqueues the tasks in `config/recurring.yml`, and they run twice.
+- `config/queue.yml` and `config/recurring.yml`, or adapt them: SteamQueue reads them too, but their options are others.
+
+Jobs with `limits_concurrency` need `include SteamQueue::Concurrency`.
 
 ### Several workers
 
@@ -173,7 +181,7 @@ step :rows do |step|
 end
 ```
 
-Don't do this with other backends: an interruption would roll back the changes but not the cursor, and skip the item.
+Rails raises an error if you do this with other backends, or with `perform_now`, as they could save the cursor without the changes. With the `:test` adapter it's allowed, but the job isn't resumed if it fails.
 
 ## Recurring jobs
 

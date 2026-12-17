@@ -6,7 +6,7 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "1d7b1896b626e163" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "facb7be391514b4f" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 
@@ -113,6 +113,16 @@ class UpgradeTest < SteamQueue::TestCase
     assert_equal [ 3 ], claim.("'*'").map(&:first)
   end
 
+  test "dead workers are still released if the last migration was rolled back" do
+    ActiveRecord::Base.transaction do
+      MIGRATIONS.last.new.migrate(:down)
+      Job.lease_connection.execute("INSERT INTO steam_queue_processes (instance_id, hostname, pid, last_heartbeat_at) VALUES (gen_random_uuid(), '', 1, now() - interval '1 day')")
+      assert Functions.call("steam_queue_reap(60, true)")
+      assert_equal 0, Functions.call("count(*) FROM steam_queue_processes")
+      raise ActiveRecord::Rollback
+    end
+  end
+
   test "the migration can be rolled back" do
     ActiveRecord::Base.transaction do
       MIGRATIONS.reverse_each { |migration| migration.new.migrate(:down) }
@@ -122,6 +132,19 @@ class UpgradeTest < SteamQueue::TestCase
       assert_equal [ CURRENT ] * 2, versions
       raise ActiveRecord::Rollback
     end
+  end
+end
+
+class PrefixedTablesTest < SteamQueue::TestCase
+  test "the migration fails if the names of the tables have a prefix" do
+    ActiveRecord::Base.transaction do
+      MIGRATIONS.reverse_each { |migration| migration.new.migrate(:down) }
+      ActiveRecord::Base.table_name_prefix = "app_"
+      assert_raises(SteamQueue::Functions::Outdated) { MIGRATIONS.first.new.migrate(:up) }
+      raise ActiveRecord::Rollback
+    end
+  ensure
+    ActiveRecord::Base.table_name_prefix = ""
   end
 end
 

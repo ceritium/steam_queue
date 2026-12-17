@@ -22,6 +22,33 @@ module SteamQueue
         end
     end
 
+    # Active Record forbids advancing inside a transaction, as the progress could be saved without the changes, or the other
+    # way around. Here they're committed together, if the transaction is in the database of the queue.
+    module TransactionalCheckpoints
+      def checkpoint!
+        open = ActiveRecord.all_open_transactions
+        return super unless open.one? && open.first.equal?(SteamQueue::Job.with_connection(&:current_transaction))
+
+        if (execution = SteamQueue::Execution.current)&.of?(self)
+          execution.checkpoint(self)
+        elsif self.class.queue_adapter_name == "test"
+          # Without a worker nobody knows if it's rolled back, so it can't be resumed
+          @steam_queue_unresumable = true
+        else
+          return super
+        end
+
+        interrupt!(reason: :stopping) if queue_adapter.stopping?
+      end
+
+      private
+        def resume_job(exception)
+          raise exception if @steam_queue_unresumable
+
+          super
+        end
+    end
+
     # Here Active Job handles the error as if it was raised in #perform, but without running any of it
     module Interruptions
       private
@@ -98,6 +125,9 @@ ActiveSupport.on_load(:active_job) do
   prepend SteamQueue::ActiveJobExtensions::Interruptions
 end
 ActiveSupport.on_load(:active_job_continuable) { prepend SteamQueue::ActiveJobExtensions::Continuable }
+# Rails prepends this one later, so it runs before ours
+require "active_record/railties/job_checkpoints"
+ActiveRecord::Railties::JobCheckpoints.prepend SteamQueue::ActiveJobExtensions::TransactionalCheckpoints
 ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
 # Rails prepends this one later, and it would put off the jobs before they're checked
 ActiveJob::EnqueueAfterTransactionCommit::ActiveJobMethods.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing

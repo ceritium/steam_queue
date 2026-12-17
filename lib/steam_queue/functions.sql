@@ -4,8 +4,8 @@
 -- Lock order: process, job, then keys sorted by key.
 -- Rows are found with = ANY(ARRAY(SELECT ... LIMIT n)) and not with a join: without knowing n,
 -- the planner expects a tenth of the table, and reads it whole.
--- The functions called for each job reuse one plan, as planning takes longer than running them. It may have been made
--- when the table was empty, so it must be right for any size: hence no sequential nor bitmap scans.
+-- Connections reuse the plans of the functions, and may have made them when the tables were empty. They must be right for
+-- any size: hence no sequential nor bitmap scans. Those called for each job never plan again, which takes longer than running.
 
 -- The only place that grants slots. The caller must hold the lock on the key. Returns one of the jobs that got a slot, or 0.
 -- Without counting, it grants one: a finished job hands its slot over. That's right unless recount is true, because if any
@@ -49,7 +49,8 @@ BEGIN
 END $$;
 
 -- Gives the slot of a job that ended to the next one. Returns its id, or 0.
-CREATE OR REPLACE FUNCTION steam_queue_hand_over(k text) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION steam_queue_hand_over(k text) RETURNS bigint LANGUAGE plpgsql
+  SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE counting boolean;
 BEGIN
   IF k IS NULL THEN RETURN 0; END IF;
@@ -60,8 +61,9 @@ END $$;
 
 -- Moves due scheduled jobs and arriving jobs on, and returns how many.
 -- If someone holds the lock on a key for long, its jobs are left for another time.
-CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql SET lock_timeout = '100ms' AS $$
-DECLARE ids bigint[]; ks text[]; due int; locked text[]; busy text[] := '{}';
+CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql
+  SET lock_timeout = '100ms' SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+DECLARE ids bigint[]; ks text[]; due int; locked text[]; busy text[] := '{}'; waits int := 0; new_key text;
 BEGIN
   -- With two admitters, SKIP LOCKED can lock a row the other one already moved, and deadlock on the key.
   IF NOT pg_try_advisory_xact_lock(hashtext('steam_queue'), 1) THEN RETURN 0; END IF;
@@ -92,8 +94,22 @@ BEGIN
     EXCEPTION WHEN lock_not_available THEN
       locked := ARRAY(SELECT key FROM steam_queue_keys WHERE key = ANY(ks) ORDER BY key FOR UPDATE SKIP LOCKED);
       ks := ARRAY(SELECT unnest(ks) EXCEPT SELECT unnest(locked));
-      -- Those that don't exist yet are being created by someone, or not, if there are none of the others
-      busy := busy || coalesce((SELECT array_agg(key) FROM steam_queue_keys WHERE key = ANY(ks)), ks);
+      locked := ARRAY(SELECT key FROM steam_queue_keys WHERE key = ANY(ks));
+      busy := busy || locked;
+      IF locked = '{}' THEN
+        -- Someone is creating one of those that don't exist yet, and only trying tells which. At random, as after a few
+        -- waits it leaves the rest.
+        FOREACH new_key IN ARRAY ARRAY(SELECT key FROM unnest(ks) key ORDER BY random()) LOOP
+          IF waits < 5 THEN
+            BEGIN
+              INSERT INTO steam_queue_keys (key) VALUES (new_key) ON CONFLICT DO NOTHING;
+              CONTINUE;
+            EXCEPTION WHEN lock_not_available THEN waits := waits + 1;
+            END;
+          END IF;
+          busy := busy || new_key;
+        END LOOP;
+      END IF;
     END;
   END LOOP;
 
@@ -179,7 +195,8 @@ $$;
 -- A process given up for dead can still finish its job, unless it was retried: it knows how the job really ended.
 -- "state + 0" rules out the partial indexes: the planner can take them for empty and prefer them to the primary key,
 -- and then read every job claimed since the last vacuum.
-CREATE OR REPLACE FUNCTION steam_queue_finish(j bigint, p bigint, outcome int, err text, keep boolean) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION steam_queue_finish(j bigint, p bigint, outcome int, err text, keep boolean) RETURNS bigint LANGUAGE plpgsql
+  SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE job record;
 BEGIN
   IF outcome = 1 THEN
@@ -207,7 +224,7 @@ END $$;
 -- Returns the jobs that failed, or NULL if it did nothing. A host that disappears can leave a transaction open with one of the jobs locked.
 -- Those are left for another time, with the process marked as dead so that it can't claim more if it comes back.
 CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, keep boolean) RETURNS bigint[]
-  LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+  LANGUAGE plpgsql SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE ids bigint[]; job record; failed bigint[] := '{}';
 BEGIN
   -- Waits for its claims
@@ -241,13 +258,15 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
 $$;
 
 -- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, deletes idle keys.
--- The threshold is for the workers with version 2, which don't say theirs.
-CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+-- The threshold is for the workers with version 2, which don't say theirs. Their column is read through JSON because it
+-- doesn't exist if the migration is rolled back.
+CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql
+  SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE p bigint; ks text[]; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
-  SELECT id INTO p FROM steam_queue_processes
-    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => coalesce(alive_threshold, default_threshold))
+  SELECT id INTO p FROM steam_queue_processes process
+    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => coalesce((to_jsonb(process)->>'alive_threshold')::float8, default_threshold))
     ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
@@ -276,7 +295,8 @@ BEGIN
 END $$;
 
 -- For jobs whose priority is changed while they're blocked
-CREATE OR REPLACE FUNCTION steam_queue_reprioritize() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION steam_queue_reprioritize() RETURNS trigger LANGUAGE plpgsql
+  SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 BEGIN
   -- Until the commit, as nobody else can see yet that the job has moved
   PERFORM FROM steam_queue_keys WHERE key = NEW.key FOR UPDATE;

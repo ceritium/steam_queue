@@ -20,7 +20,8 @@ module SteamQueue
     def initialize(id, process_id, payload, batch_id = nil, batch_callback = false, interruption = nil, advanced = false)
       @id = id
       @process_id = process_id
-      @data = ActiveSupport::JSON.decode(payload)
+      # Not ActiveSupport::JSON, which can turn the strings that look like dates into times
+      @data = JSON.parse(payload)
       @batch_id = batch_id
       @batch_callback = batch_callback
       @interruption = interruption

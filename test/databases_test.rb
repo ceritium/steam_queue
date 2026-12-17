@@ -74,4 +74,18 @@ class DatabasesTest < SteamQueue::TestCase
   ensure
     ActiveRecord.default_timezone, ENV["TZ"] = original
   end
+
+  test "jobs join the transaction of the app whatever its role or the name of its shard" do
+    config = ActiveRecord::Base.connection_db_config
+    [ [ :admin, :default ], [ :writing, :one ] ].each { |role, shard| ActiveRecord::Base.connection_handler.establish_connection(config, owner_name: ActiveRecord::Base, role:, shard:) }
+    application_record = Class.new(ActiveRecord::Base) { self.default_shard = :one }
+    rolled_back = ->(**connection) do
+      ActiveRecord::Base.connected_to(**connection) { ActiveRecord::Base.transaction { RecordJob.perform_later("a"); raise ActiveRecord::Rollback } }
+      assert_equal 0, Job.count
+    end
+    rolled_back.(role: :admin)
+    stub(ActiveRecord, :application_record_class, -> { application_record }) { rolled_back.(shard: :one) }
+  ensure
+    [ [ :admin, :default ], [ :writing, :one ] ].each { |role, shard| ActiveRecord::Base.connection_handler.remove_connection_pool("ActiveRecord::Base", role:, shard:) }
+  end
 end

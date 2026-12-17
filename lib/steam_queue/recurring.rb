@@ -6,6 +6,7 @@ module SteamQueue
   class Recurring
     # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
     TAKEOVER_AFTER = 60
+    SYNC_RETRY_INTERVAL = 10
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
@@ -17,38 +18,46 @@ module SteamQueue
     # Either the tasks themselves or the tasks under each environment
     def self.from_file(path, env)
       config = ActiveSupport::ConfigurationFile.parse(path) || {}
-      flat = config.values.any? { |value| value.is_a?(Hash) && (value.key?("schedule") || value.key?("class")) }
-      new(flat ? config : config[env] || {})
+      return new(config[env] || {}) if config.key?(env) && !task?(config[env])
+
+      # There can be templates next to the environments, which look like tasks
+      nested = config.values.any? { |value| value.is_a?(Hash) && !task?(value) && value.values.any? { |inner| task?(inner) } }
+      new(!nested && config.values.any? { |value| task?(value) } ? config : {})
     end
+
+    def self.task?(value) = value.is_a?(Hash) && (value.key?("schedule") || value.key?("class"))
+    private_class_method :task?
 
     def initialize(config)
       @tasks = config.to_h { |key, options| [ key.to_s, build(key.to_s, options.symbolize_keys) ] }
+      @unsynced = @tasks.values
     end
 
     # A task keeps its next run unless it's new or its schedule changed
     def sync
-      return if @tasks.empty?
+      return if @unsynced.empty?
 
+      @next_sync = monotonic_now + SYNC_RETRY_INTERVAL
       # Removed from the configuration a while ago, not just unknown to this version during a deploy
       Record.where.not(key: @tasks.keys).where("next_run_at < now() - interval '7 days'").delete_all
 
       # Not the host's clock, as in #schedule
       now = Functions.call("now()")
-      @tasks.each_value do |task|
-        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
-        next if record.schedule == task.schedule
-
-        record.with_lock do
-          perform_later(task) if due.exists?(key: task.key)
-          schedule(record, task.schedule, now).save!
-        end
+      @unsynced = @unsynced.reject do |task|
+        sync_task(task, now)
+        true
       rescue => error
         SteamQueue.report(error)
+        false
       end
+    rescue => error
+      SteamQueue.report(error)
     end
 
     def enqueue_due
       return if @tasks.empty?
+
+      sync if @unsynced.any? && monotonic_now >= @next_sync
 
       SteamQueue.silence { due.pluck(:key) }.each do |key|
         enqueue(key)
@@ -77,6 +86,18 @@ module SteamQueue
       rescue ArgumentError
         false
       end
+
+      def sync_task(task, now)
+        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
+        return if record.schedule == task.schedule
+
+        record.with_lock do
+          perform_later(task) if due.exists?(key: task.key)
+          schedule(record, task.schedule, now).save!
+        end
+      end
+
+      def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
 
       def due
         Record.where(key: @tasks.keys).where("next_run_at <= now()")

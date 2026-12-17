@@ -122,4 +122,27 @@ class RecurringTest < SteamQueue::TestCase
       end
     end
   end
+
+  test "a task that couldn't be saved is tried again" do
+    tasks = recurring
+    stub(Record, :create_or_find_by!, ->(**) { raise ActiveRecord::ConnectionFailed }) { tasks.sync }
+    tasks.enqueue_due
+    assert_equal 0, Record.count
+    tasks.instance_variable_set(:@next_sync, 0)
+    tasks.enqueue_due
+    assert_equal 1, Record.count
+  end
+
+  test "a file can have templates next to the environments" do
+    template = { "class" => "RecordJob", "queue" => "low" }
+    Tempfile.create([ "recurring", ".yml" ]) do |file|
+      file.write({ "report" => template, "production" => { "daily" => { **template, "schedule" => "every day" } } }.to_yaml)
+      file.flush
+      { "production" => 1, "test" => 0 }.each do |env, count|
+        SteamQueue::Recurring.from_file(file.path, env).sync
+        assert_equal count, Record.count
+        Record.delete_all
+      end
+    end
+  end
 end

@@ -85,6 +85,7 @@ module SteamQueue
         end
 
         def attributes_for(active_job, batch_id: nil, batch_callback: false)
+          Concurrency.validate_included!(active_job.class)
           retried = Execution.current
           retried = nil unless retried&.of?(active_job)
           data = active_job.serialize

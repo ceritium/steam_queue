@@ -140,6 +140,8 @@ module SteamQueue
     end
 
     def reopen # :nodoc:
+      # In a statement before, so that the next one sees the jobs retried by whoever had the lock
+      self.class.lock.where(id: id).pick(:id)
       self.class.where(id: id).update_all("finished_at = NULL, failed_at = CASE WHEN #{FAILED} THEN failed_at END")
       reload
     end
@@ -163,8 +165,8 @@ module SteamQueue
 
         job = ActiveJob::Base.deserialize(data)
         begin
-          # For its callbacks
-          job.send(:deserialize_arguments_if_needed)
+          # For its callbacks. An error of SQL would abort the whole transaction.
+          self.class.transaction(requires_new: true) { job.send(:deserialize_arguments_if_needed) }
         rescue ActiveJob::DeserializationError
           # It's the job who handles it
         end

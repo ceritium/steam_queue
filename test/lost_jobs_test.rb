@@ -319,7 +319,7 @@ class LostJobsTest < SteamQueue::TestCase
     stub(LimitedJob, :hook, -> { attempts << true; attempts.size == 1 ? raise("boom") : (running << true; sleep 1) }) do
       stub(SteamQueue, :failed, ->(id, _) { Job.find(id).retry!; running.pop }) do
         HookJob.perform_later("a")
-        drain(heartbeat_interval: 0.1)
+        with_worker(heartbeat_interval: 0.1) { wait_until { Job.none? } }
       end
     end
     assert_equal 2, attempts.size
@@ -340,7 +340,7 @@ class LostJobsTest < SteamQueue::TestCase
     stub(LimitedJob, :hook, -> { attempts << true; attempts.size == 1 ? raise("boom") : sleep(0.5) }) do
       stub(Job, :finish, lose) do
         HookJob.perform_later("a")
-        drain
+        with_worker { wait_until { Job.none? } }
       end
     end
     assert_empty Job.all
@@ -496,5 +496,63 @@ class LostJobsTest < SteamQueue::TestCase
       SteamQueue::Batch.enqueue(on_finish: RecordJob.new("empty")) { }
     end
     assert_equal 1, batch.total_jobs
+  end
+
+  test "a transaction isn't forgotten if the connection drops again while it connects" do
+    connection = Event.lease_connection
+    connection.disconnect!
+    drops = 1
+    connection.define_singleton_method(:configure_connection) do
+      raise ActiveRecord::ConnectionFailed if (drops -= 1) >= 0
+      super()
+    end
+    Event.transaction do
+      RecordJob.perform_later("a")
+      raise ActiveRecord::Rollback
+    end
+    assert_operator drops, :<, 0
+    assert_equal 0, Job.count
+  ensure
+    connection.singleton_class.remove_method(:configure_connection)
+    ActiveRecord::Base.release_connection
+  end
+
+  class RescuedTimeoutJob < ApplicationJob
+    def perform(manually)
+      Event.with_connection do |connection|
+        connection.execute("BEGIN") if manually
+        Event.insert_all!([ { name: "a" } ])
+        Timeout.timeout(0.1) { connection.execute("SELECT pg_sleep(1)") }
+      end
+    rescue Timeout::Error
+    end
+  end
+
+  test "a query that is cut off inside a transaction left open is noticed" do
+    [ true, false ].each { |manually| RescuedTimeoutJob.perform_later(manually) }
+    drain
+    assert_match(/LeftOpen/, Job.sole.error)
+    assert_equal %w[ a ], Event.names
+  end
+
+  class SlowToEnqueueJob < ApplicationJob
+    before_enqueue { sleep 1.5 }
+    def perform = nil
+  end
+
+  class LongJob < ApplicationJob
+    def perform = sleep(2.5)
+  end
+
+  test "a worker whose main loop is held up isn't given up for dead" do
+    task = { class: "LostJobsTest::SlowToEnqueueJob", schedule: "every hour" }
+    LongJob.perform_later
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 0.6, recurring: { task: }) do
+      wait_until { Job.running.any? }
+      SteamQueue::Recurring::Record.update_all("next_run_at = now()")
+      22.times { sleep 0.1; SteamQueue::ProcessRecord.reap(0.6) }
+      wait_until { SteamQueue::ExecutionRecord.any? }
+      assert_equal %w[ succeeded ], SteamQueue::ExecutionRecord.where("payload->>'job_class' = 'LostJobsTest::LongJob'").pluck(:outcome)
+    end
   end
 end

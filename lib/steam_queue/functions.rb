@@ -26,6 +26,7 @@ module SteamQueue
           # Concurrent changes of one function fail
           execute "SELECT pg_advisory_xact_lock(hashtext('steam_queue'), 0)"
           tables, functions = versions
+          raise Outdated, "Table steam_queue_jobs doesn't exist. SteamQueue doesn't support table_name_prefix nor table_name_suffix" if tables.zero?
           next unless outdated?(tables, functions) || (replace && tables == VERSION)
 
           drop

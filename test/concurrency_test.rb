@@ -178,4 +178,40 @@ class ConcurrencyTest < SteamQueue::TestCase
     assert_equal [ 2 ], Job.claim(@process_id, [ "default" ], 5, after: after, granted: [ 1, 2 ]).map(&:first)
     assert_empty Job.claim(@process_id, [ "*" ], 5, after: after, granted: [ 2 ])
   end
+
+  class SolidQueueJob < ActiveJob::Base
+    # What Solid Queue adds to every job
+    class_attribute :concurrency_key, :concurrency_on_conflict
+  end
+
+  test "rejects the jobs limited by Solid Queue, which would have no limit" do
+    SolidQueueJob.perform_later
+    SolidQueueJob.concurrency_key = ->(*) { "a" }
+    assert_raises(ArgumentError) { SolidQueueJob.perform_later }
+    assert_equal 1, Job.count
+  ensure
+    SolidQueueJob.concurrency_key = nil
+  end
+
+  test "a transaction that creates a key only makes the jobs of that key wait" do
+    %w[ a b c ].each { |key| LimitedJob.perform_later(key) }
+    Job.transaction do
+      SteamQueue.set_limit(LimitedJob.concurrency_key_for("b"), 1)
+      Thread.new { Job.admit(10) }.join
+      assert_equal %w[ ready arriving ready ], Thread.new { states }.value
+    end
+    Job.admit(10)
+    assert_equal %w[ ready ready ready ], states
+  end
+
+  test "keys being created by others don't stop admitting for long" do
+    12.times { |key| LimitedJob.perform_later(key) }
+    Job.transaction do
+      12.times { |key| SteamQueue.set_limit(LimitedJob.concurrency_key_for(key), 1) }
+      LimitedJob.perform_later("free")
+      start = Time.now
+      Thread.new { RecordJob.set(wait_until: 1.second.ago).perform_later("a"); Job.admit(10) }.join
+      assert_operator Time.now - start, :<, 2
+    end
+  end
 end

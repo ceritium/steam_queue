@@ -240,4 +240,33 @@ class BatchTest < SteamQueue::TestCase
     DeferredJob.perform_later
     assert_equal 1, Job.count
   end
+
+  class BrokenRecord < ActiveRecord::Base
+    include GlobalID::Identification
+    self.table_name = "events"
+    def self.find(id) = where("missing_column = 1").load
+  end
+
+  test "a batch finishes even if the arguments of its callback can't be loaded because of SQL" do
+    record = BrokenRecord.create!(name: "a")
+    stub(GlobalID, :app, -> { "test" }) do
+      batch = Batch.enqueue(on_finish: RecordJob.new(record)) { RecordJob.perform_later("a") }
+      drain
+      assert batch.reload.finished?
+      assert_match(/DeserializationError/, Job.sole.error)
+    end
+  end
+
+  test "a batch whose failed jobs are retried at once isn't failed anymore" do
+    batch = Batch.create!(metadata: {}, total_jobs: 2, failed_at: Time.current, finished_at: Time.current)
+    jobs = Array.new(2) { Job.create!(active_job_id: "x", queue: "q", state: :failed, payload: {}, batch_id: batch.id) }
+    other = nil
+    Job.transaction do
+      jobs.first.retry!
+      other = Thread.new { Job.find(jobs.last.id).retry! }
+      sleep 0.2
+    end
+    other.join
+    assert_nil batch.reload.failed_at
+  end
 end

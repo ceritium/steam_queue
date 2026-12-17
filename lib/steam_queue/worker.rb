@@ -53,8 +53,11 @@ module SteamQueue
       Functions.ensure!
       warn_about_settings
       OpenTransactions.watch
+      # Rails waits for all the connections to be given back before it reloads the code
+      return work if defined?(::Rails.application) && ::Rails.application&.config&.reloading_enabled?
+
       # With a connection of its own, so that its heartbeats don't have to wait for the jobs to give theirs back
-      ActiveRecord::Base.connection_pool.with_connection { work }
+      Record.connection_pool.with_connection { work }
     end
 
     def stop
@@ -80,7 +83,7 @@ module SteamQueue
           SteamQueue.warn "Active Job is enqueueing in #{ActiveJob::Base.queue_adapter_name}. Set config.active_job.queue_adapter = :steam_queue"
         end
 
-        connections = ActiveRecord::Base.connection_pool.max_connections
+        connections = Record.connection_pool.max_connections
         if @pool.is_a?(ThreadPool) && connections && connections <= @pool.size
           SteamQueue.warn "#{@pool.size} threads need #{@pool.size + 1} database connections, and the pool has #{connections}. " \
             "Jobs can fail waiting for one. Increase max_connections in config/database.yml"
@@ -104,11 +107,30 @@ module SteamQueue
         SteamQueue.stopping = false
         register
         listen if SteamQueue.listen_notify
+        start_watchdog
 
         tick until @stopping || orphaned? || died = @pool.dead?
         raise Pool::Died, "A job killed the thread that runs them" if died
       ensure
-        shutdown(crashed: died) if @process_id
+        begin
+          shutdown(crashed: died) if @process_id
+        ensure
+          @watchdog&.kill
+        end
+      end
+
+      # A slow query, or a callback of a recurring job, can hold up the main loop. The other workers would give this one up
+      # for dead, and fail the jobs that it's running.
+      def start_watchdog
+        @watchdog = Thread.new do
+          loop do
+            sleep @heartbeat_interval
+            ProcessRecord.heartbeat_outside_pool(@process_id) if now - @last_heartbeat > @heartbeat_interval * 1.5
+          rescue => error
+            SteamQueue.report(error)
+          end
+        end
+        @watchdog.name = "steam_queue-watchdog"
       end
 
       def listen

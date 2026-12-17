@@ -13,6 +13,13 @@ module SteamQueue
       raise ArgumentError, "Concurrency limit must be a non-negative integer, got #{limit.inspect}"
     end
 
+    # With Solid Queue in the Gemfile, its limits_concurrency would be silently ignored
+    def self.validate_included!(job_class)
+      return if job_class < self || !job_class.respond_to?(:concurrency_on_conflict) || job_class.concurrency_key.nil?
+
+      raise ArgumentError, "The limits_concurrency of #{job_class} is the one of Solid Queue. Add include SteamQueue::Concurrency before it"
+    end
+
     included do
       class_attribute :concurrency_options, instance_accessor: false
     end

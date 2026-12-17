@@ -12,6 +12,14 @@ module SteamQueue
         where(id: id).where("last_heartbeat_at > '-infinity'").update_all("last_heartbeat_at = clock_timestamp()").positive?
       end
 
+      # Without waiting for a connection of the pool, whose jobs may be using them all
+      def heartbeat_outside_pool(id)
+        connection = connection_db_config.new_connection
+        connection.update("UPDATE #{table_name} SET last_heartbeat_at = clock_timestamp() WHERE id = #{Integer(id)} AND last_heartbeat_at > '-infinity'")
+      ensure
+        connection&.disconnect!
+      end
+
       def release(id, crashed: false)
         failed Functions.call("steam_queue_release(?, ?, ?)::text", id, crashed, !!SteamQueue.keep_executions_for)
       end
