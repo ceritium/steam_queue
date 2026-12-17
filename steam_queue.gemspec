@@ -5,8 +5,10 @@ Gem::Specification.new do |spec|
   spec.version = SteamQueue::VERSION
   spec.authors = [ "José Galisteo" ]
   spec.summary = "Transactional, PostgreSQL-only Active Job backend with dynamic concurrency limits"
+  spec.homepage = "https://github.com/ceritium/steam_queue"
+  spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"
-  spec.files = Dir["{exe,lib}/**/*", "README.md"]
+  spec.files = Dir["{exe,lib}/**/*", "README.md", "LICENSE.txt"]
   spec.bindir = "exe"
   spec.executables = [ "steam_queue" ]
 

@@ -313,3 +313,7 @@ TIMES=5 bundle exec rake stress   # heavier stress test, showing its progress
 ```
 
 `benchmark/run.rb` compares it with Solid Queue and GoodJob, and `benchmark/backlog.rb` measures a queue with millions of jobs waiting.
+
+## License
+
+[MIT](LICENSE.txt)
