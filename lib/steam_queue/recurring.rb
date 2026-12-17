@@ -7,6 +7,8 @@ module SteamQueue
     # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
     TAKEOVER_AFTER = 60
     SYNC_RETRY_INTERVAL = 10
+    # How many there are until a cron starts over
+    CYCLES = { "s" => 60, "m" => 60, "h" => 24, "d" => 1, "mo" => 12 }
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
@@ -78,9 +80,13 @@ module SteamQueue
         Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s)
       end
 
-      # Fugit takes only the first time of "every day at 8:15 and 17:30", and "every 90 minutes" as every hour
+      # In a cron, "every 90 minutes" is every hour, and "every 10 days" is also the 31st and the 1st. Fugit takes only the first
+      # time of "every day at 8:15 and 17:30", and the hours of "every 2 hours and 30 minutes".
       def valid_schedule?(schedule)
-        return false if schedule.match(/\Aevery (\d+) ?(s|m(?!o)|h)/i) { $1.to_i > ($2.downcase == "h" ? 24 : 60) }
+        return false if schedule.match?(/\Aevery \d+ ?[a-z]+ and /i)
+
+        count, unit = schedule.match(/\Aevery (\d+) ?(s|mo|m|h|d)/i)&.captures
+        return false if count && (count.to_i.zero? || CYCLES.fetch(unit.downcase) % count.to_i != 0)
 
         Fugit.parse(schedule, multi: :fail).is_a?(Fugit::Cron)
       rescue ArgumentError
@@ -128,8 +134,27 @@ module SteamQueue
       # From the database's time: on a host whose clock is behind, its own could give the same run again
       def schedule(record, schedule, from)
         record.schedule = schedule
-        record.next_run_at = Fugit.parse(schedule).next_time(from.in_time_zone).to_t
+        record.next_run_at = next_time(schedule, from)
         record
+      end
+
+      def next_time(schedule, from)
+        cron = Fugit.parse(schedule)
+        # Fugit would take it from the environment
+        cron = Fugit::Cron.parse("#{cron.original} #{(Time.zone || Time.find_zone!("UTC")).tzinfo.name}") unless cron.timezone
+
+        time = from
+        loop do
+          # Fugit skips a run with the same local time as this one, in its own zone. No run has it in the last zone of all.
+          time = cron.next_time(time.in_time_zone("Etc/GMT+12")).to_t
+          return time unless cron.hours && repeated?(time, cron.timezone)
+        end
+      end
+
+      # Whether it's in the hour that the clock repeats at the end of summer time, for the second time
+      def repeated?(time, zone)
+        offset = zone.period_for(time).observed_utc_offset
+        zone.periods_for_local((time + offset).utc).any? { |period| period.observed_utc_offset > offset }
       end
   end
 end

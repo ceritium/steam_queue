@@ -117,6 +117,75 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal [ "first", *0..3, *0..4, "last" ].map(&:to_s), Event.names
   end
 
+  class AfterStepsJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+
+    def perform
+      step(:charge) { Event.create!(name: "charge") }
+      ContinuableJob.hook&.call(nil)
+      Event.create!(name: "end")
+    end
+  end
+
+  test "a step that ended isn't repeated if the worker is killed in the code after it" do
+    ContinuableJob.hook = ->(_) { ::Process.kill(:KILL, ::Process.pid) }
+    AfterStepsJob.perform_later
+    ::Process.wait(fork_worker)
+    release_dead_processes
+
+    ContinuableJob.hook = nil
+    drain
+    assert_equal %w[ charge end ], Event.names
+  end
+
+  class WrappedJob < ApplicationJob
+    around_perform { |_, block| Event.transaction { block.call } }
+    include ActiveJob::Continuable
+
+    def perform
+      step(:items, start: 1) do |step|
+        (step.cursor..3).each do |item|
+          Event.create!(name: item.to_s)
+          raise "boom" if item == 2
+
+          step.advance!
+        end
+      end
+    end
+  end
+
+  test "a job that fails inside its own transaction isn't resumed, and leaves nothing done" do
+    WrappedJob.perform_later
+    drain
+    assert_match(/boom/, Job.sole.error)
+    assert_empty Event.all
+  end
+
+  class CursorJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+
+    def perform
+      step(:items, start: 0) do |step|
+        Event.create!(name: "from #{step.cursor}")
+        step.advance!
+        ContinuableJob.hook&.call(nil)
+      end
+    end
+  end
+
+  test "a job whose worker is killed just after advancing for the first time is resumed" do
+    ContinuableJob.hook = ->(_) { ::Process.kill(:KILL, ::Process.pid) }
+    CursorJob.perform_later
+    ::Process.wait(fork_worker)
+    release_dead_processes
+
+    ContinuableJob.hook = nil
+    drain
+    assert_equal [ "from 0", "from 1" ], Event.names
+  end
+
   test "changes committed with the cursor are applied exactly once despite kill -9" do
     ContinuableJob.hook = ->(_) { sleep 0.002 }
     TransactionalJob.perform_later(300)

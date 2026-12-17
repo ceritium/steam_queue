@@ -37,12 +37,18 @@ module SteamQueue
       # A retry that was aborted
       return if @outcome == :failed
 
-      @outcome, @error = outcome, error
+      @outcome, @error, @retry_undone = outcome, error, false
+    end
+
+    # The job was retried in a transaction that was rolled back
+    def undo_retry
+      @retry_undone = true
     end
 
     def perform
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = self
       ActiveJob::Base.execute(@data.merge("provider_job_id" => id))
+      fail_without_retry if @retry_undone
     ensure
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = nil
     end
@@ -70,7 +76,8 @@ module SteamQueue
       return if progress == @written
 
       transaction = Job.current_transaction
-      return unless transaction.open? || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
+      # The first time too, as a job that is cut off is only resumed if it's known to have advanced
+      return unless transaction.open? || @written.equal?(@initial) || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
 
       Job.writing { write(progress, active_job.resumptions) }
       @unconfirmed = true
@@ -93,6 +100,13 @@ module SteamQueue
     end
 
     private
+      # Unless the connection was lost in the commit, and it was done
+      def fail_without_retry
+        return if Job.where(active_job_id: @data["job_id"]).where.not(id: id).exists?
+
+        @outcome, @error = :failed, ActiveJob::EnqueueError.new("The job was retried in a transaction that was rolled back")
+      end
+
       # If the connection is lost in the commit, only the database knows if it was done
       def confirm
         roll_back(Job.where(id: id).pick(:payload)&.dig("continuation") || {}) if @unconfirmed

@@ -218,12 +218,44 @@ class BatchTest < SteamQueue::TestCase
     assert_not batch.reload.finished?
   end
 
-  test "a callback that can't be enqueued doesn't finish the batch" do
+  class BrokenKeyJob < ApplicationJob
+    cattr_accessor :broken
+    limits_concurrency key: -> { broken ? raise(ArgumentError, "no key") : "a" }
+    def perform = Event.create!(name: "fixed")
+  end
+
+  test "a callback that can't be enqueued is kept as a failed job, and the others are enqueued" do
+    BrokenKeyJob.broken = false
+    failures = []
+    original, SteamQueue.on_failure = SteamQueue.on_failure, ->(error, job) { failures << [ error.class, job.job_class ] }
+    batch = Batch.enqueue(on_success: BrokenKeyJob.new, on_finish: RecordJob.new("finish")) { RecordJob.perform_later("a") }
+    BrokenKeyJob.broken = true
+    missing = Batch.enqueue(on_success: RecordJob.new("success"), on_finish: RecordJob) { RecordJob.perform_later("b") }
+    missing.update_columns(on_finish: missing.on_finish.merge("job_class" => "MissingJob"))
+    drain
+    assert batch.reload.finished? && missing.reload.finished?
+    assert_equal %w[ a b finish success ], Event.names.sort
+    assert_equal [ [ ArgumentError, "BatchTest::BrokenKeyJob" ], [ ActiveJob::UnknownJobClassError, "MissingJob" ] ], failures.sort_by(&:last)
+
+    failed = Job.failed.find_by(batch_id: batch.id)
+    assert_raises(ArgumentError) { failed.retry! }
+    BrokenKeyJob.broken = false
+    failed.reload.retry!
+    assert_equal [ "arriving", "BatchTest::BrokenKeyJob/a" ], Job.where(id: failed.id).pick(:state, :key)
+    drain
+    assert_equal "fixed", Event.names.last
+  ensure
+    SteamQueue.on_failure = original
+  end
+
+  test "a callback that can't be enqueued because of the database is left for later" do
     batch = Batch.enqueue(on_finish: RecordJob.new("finish")) { RecordJob.perform_later("a") }
     Job.delete_all
-    batch.update_columns(on_finish: batch.on_finish.merge("job_class" => "MissingJob"))
-    Batch.sweep
+    stub(Job, :enqueue_now, ->(*, **) { raise ActiveRecord::Deadlocked }) { Batch.sweep }
     assert_not batch.reload.finished?
+    Batch.sweep
+    assert batch.reload.finished?
+    assert_equal 1, Job.ready.count
   end
 
   test "old batches are deleted unless they have jobs" do

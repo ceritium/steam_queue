@@ -111,7 +111,7 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
 
-With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises.
+With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. If a job calls `retry_job` in a transaction that is rolled back, its retry is undone too, so the job fails instead of disappearing.
 
 Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
 
@@ -151,6 +151,8 @@ The batch and its jobs are committed together. For many jobs, `ActiveJob.perform
 - `on_success` is enqueued when all the jobs finish and none failed. Discarded jobs don't count as failed.
 - `on_finish` is enqueued when all the jobs finish or fail.
 
+A callback that can't be enqueued, e.g. because its class was removed, is kept as a failed job.
+
 Callbacks are job classes, or instances to give them arguments and options. Both they and the jobs of the batch find it in `SteamQueue::Batch.current`, with its `metadata`, `total_jobs`, `pending_jobs`, `completed_jobs`, `failed_jobs`, `finished?`, `succeeded?` and `failed?`.
 
 Jobs enqueued by a job of the batch don't join it unless it adds them, which is also the way to fill a big batch little by little:
@@ -175,7 +177,7 @@ Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless
 
 ## Continuations
 
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so if the worker dies they resume from there.
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends, the first time the cursor advances and every 5 s, so if the worker dies they resume from there.
 
 Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed:
 
@@ -204,7 +206,7 @@ production:
     schedule: every day at 3am
 ```
 
-Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own. A time that the clock skips when it changes to summer time isn't run that day.
+Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own. A time that the clock skips when it changes to summer time isn't run that day, and one that it repeats when it changes back is run once, unless the task runs every hour. Intervals must fit evenly in a minute, an hour, a day or a year: `every 45 minutes` or `every 10 days` raise, as a cron would start over at the next hour or month.
 
 The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back. If workers have different schedules for a task, the last one to start decides.
 

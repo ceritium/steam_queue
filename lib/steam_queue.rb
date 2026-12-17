@@ -66,6 +66,16 @@ module SteamQueue
       logger.respond_to?(:silence) ? logger.silence(&) : yield
     end
 
+    # For the column of the jobs. PostgreSQL rejects invalid UTF-8 and null bytes.
+    def describe(error)
+      message = begin
+        error.message.to_s
+      rescue => failure
+        "its message can't be read: #{failure.class}"
+      end
+      [ "#{error.class}: ".b, message.b, "\n".b, Array(error.backtrace).join("\n").b ].join.force_encoding("UTF-8").scrub.delete("\0")
+    end
+
     def failed(id, error)
       # It may have been deleted already
       job = Job.find_by(id: id) or return

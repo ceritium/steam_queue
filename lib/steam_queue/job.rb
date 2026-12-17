@@ -71,8 +71,11 @@ module SteamQueue
       private
         def insert(active_jobs, **attributes)
           rows = active_jobs.map { |job| attributes_for(job, **attributes) }
+          execution = Execution.current
+          execution = nil unless active_jobs.one? && execution&.of?(active_jobs.first)
           # Inside a transaction of the job, that one decides
-          if active_jobs.one? && (execution = Execution.current)&.of?(active_jobs.first) && !current_transaction.open?
+          current_transaction.after_rollback { execution.undo_retry } if execution && current_transaction.open?
+          if execution && !current_transaction.open?
             # They're inserted later, when the job can't rescue an error anymore
             ActiveSupport::JSON.encode(rows)
             execution.retries.concat(rows)
@@ -135,9 +138,18 @@ module SteamQueue
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
+        rebuild if batch_callback && started_at.nil?
         update!(state: self.class.send(:initial_state, key), error: nil, **NOT_INTERRUPTED)
         Batch.find_by(id: batch_id)&.reopen if batch_id && !batch_callback
       end
     end
+
+    private
+      # A callback of a batch that failed before it was enqueued, and doesn't have its key
+      def rebuild
+        job = ActiveJob::Base.deserialize(payload)
+        job.send(:deserialize_arguments_if_needed)
+        assign_attributes(self.class.send(:attributes_for, job, batch_id:, batch_callback:).slice(:key, :key_limit, :payload, :recorded_payload))
+      end
   end
 end

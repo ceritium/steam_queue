@@ -266,23 +266,13 @@ module SteamQueue
         [ outcome, error, outcome == :failed ? [] : execution.retries ]
       end
 
-      # PostgreSQL rejects invalid UTF-8 and null bytes
-      def describe(error)
-        message = begin
-          error.message.to_s
-        rescue => failure
-          "its message can't be read: #{failure.class}"
-        end
-        [ "#{error.class}: ".b, message.b, "\n".b, Array(error.backtrace).join("\n").b ].join.force_encoding("UTF-8").scrub.delete("\0")
-      end
-
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
       def finish(token, id, process_id, outcome, error, retries)
         delay = 0.1
         begin
           return if @abandoned || !@running[[ process_id, id ]].equal?(token)
 
-          granted = renewing_connection { Job.finish(id, process_id, outcome, error && describe(error), retries:) }
+          granted = renewing_connection { Job.finish(id, process_id, outcome, error && SteamQueue.describe(error), retries:) }
           @granted << granted if granted&.positive?
           # As jobs are run, so that the connections it uses are given back
           ActiveJob::Callbacks.run_callbacks(:execute) { SteamQueue.failed(id, error) } if granted && outcome == :failed

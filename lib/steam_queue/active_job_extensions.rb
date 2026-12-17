@@ -4,15 +4,25 @@ module SteamQueue
   module ActiveJobExtensions
     module Continuable
       def checkpoint!
-        SteamQueue::Execution.current&.then { |execution| execution.checkpoint(self) if execution.of?(self) }
+        steam_queue_checkpoint
         super
       end
 
+      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it
+      def step(...)
+        super.tap { steam_queue_checkpoint }
+      end
+
       private
+        def steam_queue_checkpoint
+          SteamQueue::Execution.current&.then { |execution| execution.checkpoint(self) if execution.of?(self) }
+        end
+
         # Active Job resumes a job that fails after advancing. If that was rolled back it would fail forever.
         def resume_job(exception)
           execution = SteamQueue::Execution.current
-          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && !execution.advanced?
+          # And if the job runs in a transaction, resuming it would commit what it did since it advanced, and then do it again.
+          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && (SteamQueue::Job.current_transaction.open? || !execution.advanced?)
 
           super
           return unless execution&.of?(self)

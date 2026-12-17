@@ -62,7 +62,7 @@ class RecurringTest < SteamQueue::TestCase
     old.enqueue_due
     assert_equal 1, Job.count
     assert_equal "0 4 * * *", Record.first.schedule
-    assert_equal 4, Record.first.next_run_at.localtime.hour
+    assert_equal 4, Record.first.next_run_at.utc.hour
   end
 
   test "schedules use the application's time zone unless they have their own" do
@@ -72,6 +72,32 @@ class RecurringTest < SteamQueue::TestCase
       recurring(schedule: "0 3 * * * Europe/Madrid").sync
       assert_equal 3, Record.first.next_run_at.in_time_zone("Europe/Madrid").hour
     end
+  end
+
+  # The runs since a time, if they're enqueued some seconds late
+  def runs(schedule, from, count, late: 0)
+    time = Time.utc(*from)
+    Array.new(count) { (time = recurring.send(:next_time, schedule, time)).utc.strftime("%d %H:%M").tap { time += late } }
+  end
+
+  test "a time that the clock repeats is run once, unless the task runs every hour" do
+    [ "UTC", "America/New_York", "Europe/Madrid" ].product([ 0, 0.2, 1.2, 600 ]).each do |zone, late|
+      Time.use_zone(zone) do
+        assert_equal [ "01 05:30", "02 06:30", "03 06:30" ], runs("every day at 1:30am America/New_York", [ 2026, 10, 31, 12 ], 3, late:)
+        assert_equal [ "25 00:30", "26 01:30" ], runs("30 2 * * * Europe/Madrid", [ 2026, 10, 24, 12 ], 2, late:)
+        assert_equal [ "01 04:00", "01 05:00", "01 06:00", "01 07:00" ], runs("0 * * * * America/New_York", [ 2026, 11, 1, 3, 30 ], 4, late:)
+        assert_equal [ "07 07:30", "09 06:30" ], runs("30 2 * * * America/New_York", [ 2026, 3, 7, 0 ], 2, late:)
+      end
+    end
+    # With the same time in UTC as the run in its zone
+    assert_equal [ "01 07:00" ], runs("0 2 * * * America/New_York", [ 2026, 11, 1, 2 ], 1)
+  end
+
+  test "the time zone of the environment doesn't replace the application's" do
+    original, ENV["TZ"] = ENV["TZ"], "Asia/Tokyo"
+    Time.use_zone("Europe/Madrid") { assert_equal [ "15 02:00" ], runs("every day at 4am", [ 2026, 7, 15 ], 1) }
+  ensure
+    ENV["TZ"] = original
   end
 
   test "passes arguments, queue and priority" do
@@ -85,10 +111,11 @@ class RecurringTest < SteamQueue::TestCase
     assert_raises(ArgumentError) { recurring(schedule: "whenever") }
     assert_raises(ArgumentError) { recurring(class: "Missing") }
     # Fugit would run these at other times
-    [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours" ].each do |schedule|
+    [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours", "every 45 minutes", "every 10 days", "every 5 months",
+      "every 18 months", "every 2 hours and 30 minutes" ].each do |schedule|
       assert_raises(ArgumentError, schedule) { recurring(schedule:) }
     end
-    [ "every day at 9am and 5pm", "every 30 minutes", "every 5 months", "*/10 * * * *" ].each { |schedule| recurring(schedule:) }
+    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *" ].each { |schedule| recurring(schedule:) }
   end
 
   test "a task that can't be enqueued doesn't keep the worker from starting" do

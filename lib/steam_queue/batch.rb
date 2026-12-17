@@ -20,6 +20,8 @@ module SteamQueue
     end
 
     CALLBACKS = %i[ on_failure on_success on_finish ]
+    # Of the database. The next sweep tries again.
+    TEMPORARY_ERRORS = [ ActiveRecord::ConnectionNotEstablished, ActiveRecord::QueryAborted, ActiveRecord::TransactionRollbackError, ActiveRecord::LockWaitTimeout ]
     PENDING_STATES = Job.states.except("failed").values.join(", ")
     PENDING = "EXISTS (SELECT FROM steam_queue_jobs WHERE batch_id = steam_queue_batches.id AND NOT batch_callback AND state IN (#{PENDING_STATES}))"
     FAILED = "EXISTS (SELECT FROM steam_queue_jobs WHERE batch_id = steam_queue_batches.id AND NOT batch_callback AND state = #{Job.states[:failed]})"
@@ -64,7 +66,7 @@ module SteamQueue
       # Only right if the jobs' end was committed before: the last two to finish at once don't see each other's.
       def settle(ids)
         unsettled.where(id: ids).ids.reject do |id|
-          transaction { unfinished.lock("FOR UPDATE SKIP LOCKED").find_by(id: id)&.settle }
+          transaction { unfinished.lock("FOR UPDATE SKIP LOCKED").find_by(id: id)&.settle(keep_errors: true) }
         end
       end
 
@@ -111,20 +113,21 @@ module SteamQueue
       reload
     end
 
-    # The caller must hold the lock on the batch
-    def settle # :nodoc:
+    # The caller must hold the lock on the batch. With keep_errors, a callback that can't be enqueued is kept as a failed job:
+    # otherwise the batch would never finish, nor enqueue the others.
+    def settle(keep_errors: false) # :nodoc:
       # A new statement, to see what was committed while waiting for the lock
       pending, failed = self.class.where(id: id).pick(Arel.sql(PENDING), Arel.sql(FAILED))
 
       if failed && !failed_at
         update!(failed_at: Time.current)
-        enqueue_callback(on_failure)
+        enqueue_callback(on_failure, keep_errors)
       end
 
       unless pending
         update!(finished_at: Time.current)
-        enqueue_callback(on_success) unless failed_at
-        enqueue_callback(on_finish)
+        enqueue_callback(on_success, keep_errors) unless failed_at
+        enqueue_callback(on_finish, keep_errors)
       end
 
       true
@@ -160,9 +163,20 @@ module SteamQueue
     end
 
     private
-      def enqueue_callback(data)
-        return unless data
+      def enqueue_callback(data, keep_errors)
+        self.class.transaction(requires_new: true) { build_callback(data) } if data
+      rescue *TEMPORARY_ERRORS
+        raise
+      rescue *ERRORS => error
+        raise unless keep_errors
 
+        data = data.merge("job_id" => SecureRandom.uuid)
+        job = Job.create!(active_job_id: data["job_id"], queue: data["queue_name"] || "default", priority: data["priority"] || 0, state: :failed,
+          payload: data, recorded_payload: data.except("arguments"), error: SteamQueue.describe(error), batch_id: id, batch_callback: true)
+        self.class.current_transaction.after_commit { SteamQueue.failed(job.id, error) }
+      end
+
+      def build_callback(data)
         job = ActiveJob::Base.deserialize(data)
         begin
           # For its callbacks. An error of SQL would abort the whole transaction.

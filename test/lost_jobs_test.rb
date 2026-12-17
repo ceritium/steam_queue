@@ -596,6 +596,47 @@ class LostJobsTest < SteamQueue::TestCase
     Process.kill(:KILL, worker) && Process.wait(worker)
   end
 
+  class UndoneRetryJob < ApplicationJob
+    def perform(nested, again)
+      Event.create!(name: "attempt #{executions}")
+      return if executions > 1
+
+      Event.transaction do
+        Event.transaction(requires_new: nested) do
+          retry_job
+          raise ActiveRecord::Rollback if nested
+        end
+        raise ActiveRecord::Rollback unless nested
+      end
+      retry_job if again
+    end
+  end
+
+  test "a job that's retried in a transaction that is rolled back fails, unless it's retried again" do
+    [ true, false ].each do |nested|
+      UndoneRetryJob.perform_later(nested, false)
+      drain
+      assert_match(/rolled back/, Job.sole.error)
+      Job.delete_all
+
+      UndoneRetryJob.perform_later(nested, true)
+      drain
+      assert_equal 0, Job.count
+      assert_equal [ "attempt 1", "attempt 1", "attempt 2" ], Event.names
+      Event.delete_all
+    end
+  end
+
+  test "a retry whose transaction was committed isn't lost even if the response was" do
+    UndoneRetryJob.perform_later(false, false)
+    process_id = ProcessRecord.register(SecureRandom.uuid)
+    id, payload, = Job.claim(process_id, [ "*" ], 1).sole
+    execution = SteamQueue::Execution.new(id, process_id, payload)
+    Job.create!(active_job_id: Job.find(id).active_job_id, queue: "default", state: :ready, payload: {})
+    execution.perform
+    assert_equal :retried, execution.outcome
+  end
+
   class RescuedTimeoutJob < ApplicationJob
     def perform(manually)
       Event.with_connection do |connection|
