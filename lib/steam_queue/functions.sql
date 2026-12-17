@@ -260,8 +260,9 @@ $$;
 -- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, deletes idle keys.
 -- The threshold is for the workers with version 2, which don't say theirs. Their column is read through JSON because it
 -- doesn't exist if the migration is rolled back.
+-- Before PostgreSQL 18, a scan that can't be avoided seems so expensive with enable_seqscan = off that the query is compiled.
 CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql
-  SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+  SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
 DECLARE p bigint; ks text[]; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked

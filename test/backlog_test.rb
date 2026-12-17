@@ -69,8 +69,12 @@ class BacklogTest < SteamQueue::TestCase
     end
   end
 
+  class SlowRecordJob < RecordJob
+    def perform(name) = sleep(0.02).then { super }
+  end
+
   test "a job with more priority doesn't wait for the rest" do
-    200.times { RecordJob.set(priority: 5).perform_later("low") }
+    200.times { SlowRecordJob.set(priority: 5).perform_later("low") }
     with_worker(threads: 1) do
       wait_until { Event.count > 20 }
       RecordJob.set(priority: 1).perform_later("high")
