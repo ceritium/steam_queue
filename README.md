@@ -1,6 +1,11 @@
 # SteamQueue
 
-An Active Job backend for PostgreSQL that lives in your application's database. Experimental.
+[![Test](https://github.com/ceritium/steam_queue/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/ceritium/steam_queue/actions/workflows/test.yml)
+
+An Active Job backend for PostgreSQL that lives in your application's database.
+
+> [!WARNING]
+> **This is an experiment. Don't use it in production.** It has never run a real application. Reviews still find serious bugs, including jobs that are lost, repeated or stuck. Its API and its tables can change at any time, without a way to upgrade. For production use [Solid Queue](https://github.com/rails/solid_queue) or [GoodJob](https://github.com/bensheldon/good_job).
 
 - **Transactional.** Enqueueing is a single `INSERT` on your connection: the job commits or rolls back with your data, and takes no lock that other transactions or workers could wait for.
 - **Concurrency limits** by key, with dynamic limits. A blocked job isn't picked up until it has a slot.
@@ -14,8 +19,10 @@ An Active Job backend for PostgreSQL that lives in your application's database. 
 
 It needs Ruby 3.4, Rails 8.1 and PostgreSQL 15, or later versions.
 
+It isn't in RubyGems yet:
+
 ```ruby
-gem "steam_queue"
+gem "steam_queue", github: "ceritium/steam_queue"
 gem "async" # only for fibers
 ```
 

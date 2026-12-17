@@ -4,6 +4,9 @@ on:
   push:
     branches: [ master ]
   pull_request:
+  # There's no Gemfile.lock, so it also tests the new versions of Rails
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 permissions:
