@@ -10,6 +10,8 @@ module SteamQueue
     # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
     # They wait for this many times what they took the last time, so they never take most of the time.
     BACKOFF = 10
+    # Other workers may have claimed them
+    MAX_GRANTED = 20
 
     attr_reader :process_id, :shutdown_timeout
     attr_writer :supervisor_pid
@@ -31,6 +33,8 @@ module SteamQueue
 
       @instance_id = SecureRandom.uuid
       @wake = Thread::Queue.new
+      @granted = Thread::Queue.new
+      @granted_ids = []
       @running = Concurrent::Map.new
       @unsettled_batches = Concurrent::Map.new
       @pool = (fibers ? FiberPool : ThreadPool).new(fibers || threads || DEFAULT_THREADS) { @wake << true }
@@ -104,20 +108,25 @@ module SteamQueue
         admitted
       end
 
-      # Continues after the last job it claimed, and starts over from time to time in case there are new ones before it
+      # Continues after the last job it claimed, and starts over from time to time in case there are new ones before it.
+      # The jobs that got the slot of one that finished here are often before it, but their ids are known.
       def claim
         capacity = @pool.available
         return if capacity.zero?
 
-        if @last_claimed && now < @next_full_claim
-          jobs = SteamQueue.silence { Job.claim(@process_id, @queues, capacity, after: @last_claimed) }
-        else
+        @granted_ids << @granted.pop until @granted.empty?
+        if now >= @next_full_claim
+          @granted_ids.clear
           jobs, @next_full_claim = backing_off { Job.claim(@process_id, @queues, capacity) }
+          @last_claimed = nil if jobs.any?
+        elsif @last_claimed
+          jobs = SteamQueue.silence { Job.claim(@process_id, @queues, capacity, after: @last_claimed, granted: @granted_ids) }
+          @granted_ids = jobs.size == capacity ? (@granted_ids - jobs.map(&:first)).last(MAX_GRANTED) : []
+        else
+          return
         end
         start(jobs)
-
-        continued, @last_claimed = @last_claimed, jobs.size == capacity ? jobs.last.values_at(4, 0) : nil
-        claim if continued && !@last_claimed
+        @last_claimed = [ @last_claimed, jobs.last&.values_at(4, 0) ].compact.max
       end
 
       def start(jobs)
@@ -151,7 +160,8 @@ module SteamQueue
         begin
           return if @abandoned
 
-          Job.finish(id, process_id, error)
+          granted = Job.finish(id, process_id, error)
+          @granted << granted if granted&.positive?
         rescue => failure
           SteamQueue.report(failure)
           sleep delay

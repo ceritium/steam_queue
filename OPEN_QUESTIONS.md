@@ -27,7 +27,7 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 ## Design
 
-15. **Long transactions slow down the jobs that have a concurrency key.** PostgreSQL can't vacuum the rows of finished jobs while an older transaction is open, and counting the slots of a key reads all of them. The busier the key, the worse. Passing the slot on without counting would avoid most of it, but needs another way to know that the limit was lowered.
+15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or at the next heartbeat if the key was left without any. Is that enough, or should that be forbidden with a trigger?
 16. **The functions are created by the migration or at boot.** There's no way yet to upgrade them when the gem changes.
 17. **The history is off by default** (`keep_finished_jobs_for`), and has no dashboard. Each attempt of a retried job is a row that looks finished, without the error. Should it keep the error?
 18. **Queues**: wildcards and priorities between them (see Ideas in the README).

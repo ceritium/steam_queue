@@ -29,14 +29,14 @@ module SteamQueue
         Functions.call("steam_queue_admit(?)", batch_size)
       end
 
-      # Only jobs after a [ priority, id ], if given
-      def claim(process_id, queues, limit, after: nil)
+      # Only jobs after a [ priority, id ], if given, and those with the ids in granted
+      def claim(process_id, queues, limit, after: nil, granted: [])
         after ||= [ MINIMUM_PRIORITY, 0 ]
-        sql = sanitize_sql([ "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ?, ?, ?)", process_id, queues, limit, *after ])
+        sql = sanitize_sql([ "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ?, ?, ?, ARRAY[?]::bigint[])", process_id, queues, limit, *after, granted ])
         with_connection { |connection| connection.select_rows(sql, "SteamQueue Claim") }
       end
 
-      # False if the job no longer belongs to the process
+      # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0
       def finish(id, process_id, error = nil)
         Functions.call("steam_queue_finish(?, ?, ?::text, ?)", id, process_id, error, !!SteamQueue.keep_finished_jobs_for)
       end

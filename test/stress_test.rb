@@ -58,7 +58,7 @@ class StressTest < SteamQueue::TestCase
 
   test "detects slots granted over the limit" do
     execute SteamQueue::Functions::SQL[/CREATE OR REPLACE FUNCTION steam_queue_fill.*?\$\$;/m]
-      .sub("greatest(coalesce(k.limit_override, k.job_limit) -", "greatest(1 + coalesce(k.limit_override, k.job_limit) -")
+      .tap { |sql| sql.sub!("coalesce(this.limit_override, this.job_limit) - held", '\0 + 1') || flunk }
     assert_raises(Minitest::Assertion) { stress threads: 5 }
   ensure
     SteamQueue::Functions.install

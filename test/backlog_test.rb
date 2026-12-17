@@ -13,14 +13,24 @@ class BacklogTest < SteamQueue::TestCase
 
   def execute(sql) = Job.with_connection { |connection| connection.execute(sql) }
 
-  def assert_reads_few_rows
+  def assert_reads_few_rows(limit = 500)
     # From the table and from each index, dead rows included
     read = -> { Job.with_connection { |c| c.uncached { c.select_value("SELECT sum(pg_stat_get_xact_tuples_returned(oid)) FROM pg_class WHERE relname ~ 'steam_queue_jobs'") } } }
     Job.transaction do
       before = read.call
       yield
-      assert_operator read.call - before, :<, 500
+      assert_operator read.call - before, :<, limit
     end
+  end
+
+  def with_old_transaction
+    started, finish = Thread::Queue.new, Thread::Queue.new
+    reader = Thread.new { Job.transaction(isolation: :repeatable_read) { Job.count; started << true; finish.pop } }
+    started.pop
+    yield
+  ensure
+    finish << true
+    reader.join
   end
 
   test "claiming" do
@@ -32,19 +42,31 @@ class BacklogTest < SteamQueue::TestCase
   end
 
   test "claiming after the last job and finishing, with an old transaction that keeps the claimed ones from being vacuumed" do
-    started, finish = Thread::Queue.new, Thread::Queue.new
-    reader = Thread.new { Job.transaction(isolation: :repeatable_read) { Job.count; started << true; finish.pop } }
-    started.pop
-    insert :ready
-    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
-    last = Job.claim(process_id, [ "*" ], 10_000).last.values_at(4, 0)
-    [ [ "*" ], [ "mailers", "default" ] ].each do |queues|
-      assert_reads_few_rows { assert_operator Job.claim(process_id, queues, 5, after: last).first.first, :>, last.last }
+    with_old_transaction do
+      insert :ready
+      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+      last = Job.claim(process_id, [ "*" ], 10_000).last.values_at(4, 0)
+      [ [ "*" ], [ "mailers", "default" ] ].each do |queues|
+        assert_reads_few_rows { assert_operator Job.claim(process_id, queues, 5, after: last).first.first, :>, last.last }
+      end
+      assert_reads_few_rows { assert Job.finish(last.last, process_id) }
     end
-    assert_reads_few_rows { assert Job.finish(last.last, process_id) }
-  ensure
-    finish << true
-    reader.join
+  end
+
+  test "handing a slot over, with an old transaction that keeps the finished jobs of the key from being vacuumed" do
+    with_old_transaction do
+      insert :blocked, key: "'k'", key_limit: 1
+      SteamQueue.set_limit("k", 1)
+      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+      after, next_id = nil, 1
+      run = proc do
+        id, *, priority = Job.claim(process_id, [ "*" ], 1, after: after, granted: [ next_id ]).sole
+        after, next_id = [ priority, id ], Job.finish(id, process_id)
+      end
+      3000.times(&run)
+      # Each one reads the jobs finished since the last count, which is about 1 of every 64
+      assert_reads_few_rows(200 * 500) { 200.times(&run) }
+    end
   end
 
   test "a job with more priority doesn't wait for the rest" do
