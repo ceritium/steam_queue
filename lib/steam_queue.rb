@@ -16,6 +16,7 @@ module SteamQueue
   autoload :ProcessRecord, "steam_queue/process_record"
   autoload :Listener, "steam_queue/listener"
   autoload :Notifier, "steam_queue/notifier"
+  %i[ Interrupted WorkerStopped WorkerDied ].each { |name| autoload name, "steam_queue/interrupted" }
   autoload :OpenTransactions, "steam_queue/open_transactions"
   autoload :Pool, "steam_queue/pool"
   autoload :ThreadPool, "steam_queue/thread_pool"

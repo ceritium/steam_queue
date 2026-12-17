@@ -1,7 +1,7 @@
 module SteamQueue
   # Runs each worker in its own process and replaces the ones that die.
   class Supervisor
-    WorkerDied = Class.new(StandardError)
+    ChildDied = Class.new(StandardError)
     Child = Data.define(:worker, :options, :started_at, :restart_delay)
     Restart = Data.define(:at, :options, :delay)
 
@@ -60,7 +60,7 @@ module SteamQueue
           child = @children.delete(pid)
           next if @stopping && status.success?
 
-          SteamQueue.report(WorkerDied.new("Worker died (#{child.worker}): #{status}"))
+          SteamQueue.report(ChildDied.new("Worker died (#{child.worker}): #{status}"))
           release(child, crashed: true)
           schedule_restart(child)
         end

@@ -9,20 +9,26 @@ module SteamQueue
     # Whether the job left a transaction open
     attr_accessor :left_open
     attr_reader :id, :process_id, :batch_id, :batch_callback, :outcome, :error
+    # The rows of the retries of this job. They're inserted when it finishes, in the same transaction: if the worker died in
+    # between, there would be two copies of the job.
+    attr_reader :retries
 
     def self.current
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution]
     end
 
-    def initialize(id, process_id, payload, batch_id = nil, batch_callback = false)
+    def initialize(id, process_id, payload, batch_id = nil, batch_callback = false, interruption = nil, advanced = false)
       @id = id
       @process_id = process_id
       @data = ActiveSupport::JSON.decode(payload)
       @batch_id = batch_id
       @batch_callback = batch_callback
+      @interruption = interruption
+      @interrupted_after_advancing = advanced
       @initial = @committed = @written = @data["continuation"] || {}
       @written_at = now
       @outcome = :succeeded
+      @retries = []
     end
 
     # For the errors that Active Job handles, which don't reach the worker
@@ -36,6 +42,16 @@ module SteamQueue
     ensure
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = nil
     end
+
+    # The error of the previous execution, if it was cut off
+    def interruption
+      case ExecutionRecord.outcomes.key(@interruption)
+      when "crashed" then WorkerDied.new
+      when "interrupted" then WorkerStopped.new
+      end
+    end
+
+    def interrupted_after_advancing? = @interrupted_after_advancing
 
     def of?(active_job)
       active_job.job_id == @data["job_id"]
@@ -83,11 +99,10 @@ module SteamQueue
         @unconfirmed = false
       end
 
-      # A job that advances isn't the one crashing its workers
       def write(progress, resumptions)
         data = @data.merge("continuation" => progress, "resumptions" => resumptions)
         # See steam_queue_finish for the "+ 0"
-        updated = Job.where(id: id, process_id: process_id).where("state + 0 = ?", Job.states[:running]).update_all(payload: data, crashes: 0)
+        updated = Job.where(id: id, process_id: process_id).where("state + 0 = ?", Job.states[:running]).update_all(payload: data, advanced: true)
         raise Lost, "Job #{id} was given to another worker" if updated.zero?
 
         @written = progress

@@ -136,17 +136,13 @@ class ExecutionRecordTest < SteamQueue::TestCase
     assert_nil ExecutionRecord.third.error
   end
 
-  test "each time that its worker died" do
+  test "a job whose worker died, only once" do
     RecordJob.perform_later("a")
-    ids = 3.times.map do
-      SteamQueue::ProcessRecord.register(SecureRandom.uuid).tap do |id|
-        Job.claim(id, [ "*" ], 1)
-        SteamQueue::ProcessRecord.where(id: id).update_all("last_heartbeat_at = now() - interval '2 minutes'")
-        SteamQueue::ProcessRecord.reap(60, 3)
-      end
-    end
-    assert_equal ids.map { |id| [ id, "crashed" ] }, ExecutionRecord.order(:id).pluck(:process_id, :outcome)
-    assert Job.sole.failed?
+    id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+    Job.claim(id, [ "*" ], 1)
+    SteamQueue::ProcessRecord.release(id, crashed: true)
+    drain
+    assert_equal [ [ id, "crashed" ] ], ExecutionRecord.pluck(:process_id, :outcome)
   end
 
   test "jobs still running when the worker stops" do
@@ -155,7 +151,6 @@ class ExecutionRecordTest < SteamQueue::TestCase
     Job.claim(process_id, [ "*" ], 1)
     SteamQueue::ProcessRecord.release(process_id)
     assert_equal %w[ interrupted ], outcomes
-    assert Job.sole.failed?
   end
 
   test "leaves out the arguments of the jobs that don't log them" do
@@ -173,11 +168,8 @@ class ExecutionRecordTest < SteamQueue::TestCase
     SecretJob.perform_later("s3cr3t")
     process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
     Job.claim(process_id, [ "*" ], 1)
-    SteamQueue::ProcessRecord.release(process_id, crashed: true, max_crashes: 3)
+    SteamQueue::ProcessRecord.release(process_id, crashed: true)
     assert_not ExecutionRecord.sole.payload.key?("arguments")
-
-    drain
-    assert_equal [ "s3cr3t" ], Event.names
   end
 
   test "can leave out the arguments of all the jobs" do

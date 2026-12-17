@@ -10,7 +10,15 @@ class SupervisorTest < SteamQueue::TestCase
     end
   end
 
-  teardown { stop(:KILL) if @supervisor }
+  class RepeatablePidJob < PidJob
+    retry_on SteamQueue::WorkerDied, wait: 0
+  end
+
+  # Its workers would go on until their jobs end, and then release a process of another test with the same id
+  teardown do
+    stop(:KILL) if @supervisor
+    worker_pids.each { |pid| Process.kill(:KILL, pid) if alive?(pid) }
+  end
 
   def supervise(*workers, &before)
     @supervisor = fork do
@@ -61,8 +69,8 @@ class SupervisorTest < SteamQueue::TestCase
   end
 
   test "or runs them again, if they can be repeated" do
-    PidJob.perform_later(30)
-    supervise({ threads: 1, max_crashes: 3 })
+    RepeatablePidJob.perform_later(30)
+    supervise({ threads: 1 })
     wait_until { Event.any? }
     dead = Event.names.first.to_i
     Process.kill(:KILL, dead)
@@ -70,15 +78,18 @@ class SupervisorTest < SteamQueue::TestCase
     wait_until { Event.count == 2 }
     assert_not_equal dead, Event.names.last.to_i
     assert_equal [ Event.names.last.to_i ], worker_pids
-    assert_equal 1, Job.first.crashes
   end
 
-  test "kills the workers that don't stop in time, and their jobs fail" do
+  test "kills the workers that don't stop in time, and their jobs fail in the next one" do
     PidJob.perform_later(30)
     supervise({ shutdown_timeout: 0.1 })
     wait_until { Event.any? }
     stop(:TERM)
-    assert_equal [ [ "failed", 0 ] ], Job.pluck(:state, :crashes)
+    assert_equal [ "ready" ], states
+    supervise({})
+    wait_until { Job.failed.any? }
+    assert_match(/WorkerStopped/, Job.sole.error)
+    assert_equal 1, Event.count
   end
 
   test "workers stop if the supervisor dies" do

@@ -79,30 +79,24 @@ module WorkerTests
       assert_equal 0, SteamQueue::ProcessRecord.count
     end
 
-    test "stopping past the timeout kills running jobs, which fail" do
+    test "stopping past the timeout kills running jobs" do
       SleepJob.perform_later("a", 30)
       with_worker(shutdown_timeout: 0.1, **pool) { wait_until { Event.any? } }
       assert_equal [ "a started" ], Event.names
-      assert_equal [ [ "failed", "SteamQueue: the worker stopped while running this job" ] ], Job.pluck(:state, :error)
+      assert_equal [ [ "ready", 5 ] ], Job.pluck(:state, :interruption)
       assert_equal 0, SteamQueue::ProcessRecord.count
     end
 
-    test "or gives them back, if they can be repeated" do
-      SleepJob.perform_later("a", 30)
-      with_worker(shutdown_timeout: 0.1, max_crashes: 2, **pool) { wait_until { Event.any? } }
-      assert_equal [ [ "ready", 0, nil ] ], Job.pluck(:state, :crashes, :process_id)
-    end
-
-    test "a pruned worker registers again, and can't finish the jobs it lost" do
+    test "a pruned worker registers again, and still finishes its jobs" do
       SleepJob.perform_later("a", 0.5)
       with_worker(heartbeat_interval: 0.1, **pool) do |worker|
         wait_until { Event.any? }
         pruned = worker.process_id
-        SteamQueue::Functions.call("steam_queue_release(?, true, 3, true)::text", pruned)
+        SteamQueue::Functions.call("steam_queue_release(?, true, true)::text", pruned)
         wait_until { worker.process_id != pruned }
         wait_until { Job.none? }
       end
-      assert_equal 2, Event.where(name: "a finished").count
+      assert_equal 1, Event.where(name: "a finished").count
     end
 
     test "claims whose response was lost are released" do
@@ -121,9 +115,9 @@ module WorkerTests
       flaky = Job.method(:finish).to_proc
       Job.singleton_class.alias_method(:original_finish, :finish)
       Job.singleton_class.silence_redefinition_of_method(:finish)
-      Job.define_singleton_method(:finish) do |*args|
+      Job.define_singleton_method(:finish) do |*args, **options|
         raise ActiveRecord::ConnectionFailed, "down" if (failures -= 1) >= 0
-        flaky.call(*args)
+        flaky.call(*args, **options)
       end
       drain(**pool)
       assert_equal %w[ a ], Event.names
@@ -162,28 +156,22 @@ class FiberWorkerTest < SteamQueue::TestCase
 end
 
 class CrashTest < SteamQueue::TestCase
-  test "a dead worker's jobs go back to ready with their slot, until they crash too many" do
+  test "a dead worker's jobs go back to ready with their slot" do
     2.times { LimitedJob.perform_later("a") }
     Job.admit(10)
+    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+    assert_equal 1, Job.claim(process_id, [ "*" ], 10).size
+    assert_not SteamQueue::ProcessRecord.reap(60)
 
-    2.times do |crashes|
-      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
-      assert_equal 1, Job.claim(process_id, [ "*" ], 10).size
-      assert_not SteamQueue::ProcessRecord.reap(60, 2)
-
-      SteamQueue::ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '61 seconds'")
-      assert SteamQueue::ProcessRecord.reap(60, 2)
-      assert_empty Job.claim(process_id, [ "*" ], 10)
-      assert_not Job.finish(1, process_id) if crashes.zero?
-      assert_equal crashes + 1, Job.find(1).crashes
-      assert_equal (crashes.zero? ? %w[ ready blocked ] : %w[ failed ready ]), states
-    end
-    assert_match(/worker died 2 times/, Job.find(1).error)
+    SteamQueue::ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '61 seconds'")
+    assert SteamQueue::ProcessRecord.reap(60)
+    assert_empty Job.claim(process_id, [ "*" ], 10)
+    assert_equal %w[ ready blocked ], states
   end
 
   test "a dead worker that left a job locked doesn't block the others" do
     %w[ locked free ].each do |name|
-      RecordJob.perform_later(name)
+      RepeatableJob.perform_later(name)
       Job.claim(SteamQueue::ProcessRecord.register(SecureRandom.uuid), [ "*" ], 1)
     end
     SteamQueue::ProcessRecord.update_all("last_heartbeat_at = now() - interval '1 hour'")
@@ -191,7 +179,7 @@ class CrashTest < SteamQueue::TestCase
     locked, unlock = Thread::Queue.new, Thread::Queue.new
     transaction = Thread.new { Job.transaction { Job.lock.find(1); locked << true; unlock.pop } }
     locked.pop
-    with_worker(heartbeat_interval: 0.1, alive_threshold: 30, max_crashes: 2) do
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30) do
       RecordJob.perform_later("new")
       wait_until(20) { Event.count == 2 }
       assert_equal [ "free", "new" ], Event.names.sort

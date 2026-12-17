@@ -44,7 +44,7 @@ production:
       fibers: 100
 ```
 
-With more than one process, a supervisor forks them, replaces the ones that die and marks their jobs as [failed](#failures) right away. Workers accept `queues`, `threads` or `fibers`, `processes`, `polling_interval`, `shutdown_timeout`, `heartbeat_interval`, `alive_threshold` and `max_crashes`.
+With more than one process, a supervisor forks them and replaces the ones that die. Workers accept `queues`, `threads` or `fibers`, `processes`, `polling_interval`, `shutdown_timeout`, `heartbeat_interval` and `alive_threshold`.
 
 ### Latency
 
@@ -60,7 +60,18 @@ The notification is sent after the commit, as an extra query, because `NOTIFY` i
 
 ### Stopping
 
-`TERM` and `INT` wait for running jobs up to `--shutdown-timeout` (25 s). The ones that are still running are killed and marked as [failed](#failures). See `steam_queue --help`.
+`TERM` and `INT` wait for running jobs for 25 s, and then [interrupt](#interrupted-jobs) the ones that haven't ended. Change it with `shutdown_timeout` in `config/queue.yml`, for all the workers or for one of them, or with `--shutdown-timeout`:
+
+```yaml
+production:
+  shutdown_timeout: 60
+  workers:
+    - queues: default
+    - queues: imports
+      shutdown_timeout: 600
+```
+
+Whatever runs the workers must wait longer before it kills them: 10 s more than the longest one with a supervisor (e.g. `terminationGracePeriodSeconds` in Kubernetes, 30 s by default, or `kill_timeout` in Fly.io, 5 s).
 
 ## Transactions
 
@@ -126,9 +137,9 @@ Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless
 
 ## Continuations
 
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so if the worker dies they can be [retried](#failures) from there.
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so if the worker dies they resume from there.
 
-Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed and the job is retried:
+Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed:
 
 ```ruby
 step :rows do |step|
@@ -164,11 +175,27 @@ The next run is stored in the database and advances in the transaction that enqu
 A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.
 
 - A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again.
-- If a worker dies, or has to kill a job to stop, the job fails: it may have run in part. With a supervisor that's right away, and without it after 60 s without a heartbeat.
-- If all the jobs of a worker are idempotent, `max_crashes: 3` runs them again instead, until they kill 3 workers.
+- If a worker dies, or stops before a job ends, the job may have run in part, so it isn't run again. Another worker raises `SteamQueue::WorkerDied` or `SteamQueue::WorkerStopped` in its place, and it fails unless it [handles the error](#interrupted-jobs).
 - A job that leaves a transaction open fails, as its changes are rolled back.
-- [Continuations](#continuations) are interrupted when the worker stops, and resumed by another one. If their worker dies they fail too, and `retry!` resumes them from their last saved progress.
 - Every execution is [recorded](#history), with its error.
+
+### Interrupted jobs
+
+Jobs that can run again, e.g. because they're idempotent, say so with Active Job's own `retry_on`. `discard_on` and `rescue_from` work too:
+
+```ruby
+class ImportJob < ApplicationJob
+  retry_on SteamQueue::WorkerStopped            # a deploy cut it off
+  retry_on SteamQueue::WorkerDied, attempts: 3  # its worker was killed, perhaps by the job itself
+end
+```
+
+`SteamQueue::Interrupted` is for both. They aren't `StandardError`s, so a generic `retry_on StandardError` doesn't repeat these jobs.
+
+- How long a worker waits for its jobs before it stops is the [`shutdown_timeout`](#stopping).
+- A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).
+- The job keeps its concurrency slot until a worker of its queue handles the error.
+- [Continuations](#continuations) that advanced since they last started are resumed without a `retry_on`, as Active Job does with any other error. Set `self.resume_errors_after_advancing = false` to turn it off.
 
 ## History
 
@@ -186,6 +213,8 @@ SteamQueue::ExecutionRecord.where(active_job_id: job.job_id).order(:id).pluck(:o
 | `failed` | It's now in `SteamQueue::Job.failed` |
 | `crashed` | Its worker died. `finished_at` is when that was noticed |
 | `interrupted` | Its worker stopped before it ended |
+
+Failing because of an [interruption](#interrupted-jobs) isn't recorded as another execution.
 
 It also has the arguments, queue, priority, key, batch and process. Jobs waiting or running aren't there, but in `SteamQueue::Job`.
 

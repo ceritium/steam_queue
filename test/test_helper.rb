@@ -38,6 +38,10 @@ class RecordJob < ApplicationJob
   def perform(name) = Event.create!(name: name)
 end
 
+class RepeatableJob < RecordJob
+  retry_on SteamQueue::Interrupted, wait: 0, attempts: :unlimited
+end
+
 class LimitedJob < ApplicationJob
   limits_concurrency key: ->(key, *) { key }, to: ->(_key, limit = 1) { limit }
 

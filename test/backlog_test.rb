@@ -60,7 +60,7 @@ class BacklogTest < SteamQueue::TestCase
       process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
       after, next_id = nil, 1
       run = proc do
-        id, *, priority = Job.claim(process_id, [ "*" ], 1, after: after, granted: [ next_id ]).sole
+        id, priority = Job.claim(process_id, [ "*" ], 1, after: after, granted: [ next_id ]).sole.values_at(0, 4)
         after, next_id = [ priority, id ], Job.finish(id, process_id)
       end
       3000.times(&run)

@@ -12,10 +12,14 @@ class StressTest < SteamQueue::TestCase
     limits_concurrency key: ->(key, _) { key }, to: ->(_, limit) { limit }
 
     def perform(key, _limit)
-      run = Run.create!(job_id: provider_job_id, key: "#{self.class.name}/#{key}", pid: Process.pid)
+      run = Run.create!(job_id: provider_job_id, active_job_id: job_id, key: "#{self.class.name}/#{key}", pid: Process.pid)
       sleep rand * 0.01
       Run.where(id: run.id).update_all("ended_at = clock_timestamp()")
     end
+  end
+
+  class RepeatableStressJob < StressJob
+    retry_on SteamQueue::WorkerDied, wait: 0, attempts: :unlimited
   end
 
   class Run < ActiveRecord::Base
@@ -25,7 +29,7 @@ class StressTest < SteamQueue::TestCase
   setup do
     execute <<~SQL
       DROP TABLE IF EXISTS stress_runs, stress_limits, stress_grants;
-      CREATE TABLE stress_runs (id bigserial PRIMARY KEY, job_id bigint, key text, pid int,
+      CREATE TABLE stress_runs (id bigserial PRIMARY KEY, job_id bigint, active_job_id text, key text, pid int,
         started_at timestamptz DEFAULT clock_timestamp(), ended_at timestamptz);
       CREATE TABLE stress_limits (id bigserial PRIMARY KEY, key text, value int, at timestamptz DEFAULT clock_timestamp());
       CREATE TABLE stress_grants (job_id bigint PRIMARY KEY, at timestamptz DEFAULT clock_timestamp());
@@ -57,7 +61,7 @@ class StressTest < SteamQueue::TestCase
   end
 
   test "without repeating any job" do
-    stress threads: 5, max_crashes: 1
+    stress StressJob, threads: 5
   end
 
   test "detects slots granted over the limit" do
@@ -69,11 +73,10 @@ class StressTest < SteamQueue::TestCase
   end
 
   private
-    def stress(max_crashes: 1000, **pool)
-      pool[:max_crashes] = max_crashes
+    def stress(job_class = RepeatableStressJob, **pool)
       4.times { start_worker(**pool) }
       deaths = []
-      producers = Array.new(PRODUCERS) { Thread.new { produce } }
+      producers = Array.new(PRODUCERS) { Thread.new { produce(job_class) } }
       killer = Thread.new do
         KILLS.times do
           sleep 0.3
@@ -86,11 +89,11 @@ class StressTest < SteamQueue::TestCase
 
       while producers.any?(&:alive?) || killer.alive?
         show_progress(deaths.size)
-        SteamQueue.set_limit("StressTest::StressJob/#{rand(KEYS)}", [ nil, 0, 1, 2, 4 ].sample)
+        SteamQueue.set_limit("#{job_class.name}/#{rand(KEYS)}", [ nil, 0, 1, 2, 4 ].sample)
         sleep 0.01
       end
       (producers + [ killer ]).each(&:join)
-      KEYS.times { |key| SteamQueue.set_limit("StressTest::StressJob/#{key}", nil) }
+      KEYS.times { |key| SteamQueue.set_limit("#{job_class.name}/#{key}", nil) }
       wait_until(60) do
         show_progress(deaths.size)
         Job.where.not(state: :failed).none?
@@ -98,20 +101,20 @@ class StressTest < SteamQueue::TestCase
 
       deaths.each { |pid, at| Run.where(pid: pid).update_all([ "ended_at = least(ended_at, ?::timestamptz)", at ]) }
       jobs = PRODUCERS * TRANSACTIONS * 3
-      failed = Job.failed.ids
-      executions = SteamQueue::ExecutionRecord.group(:job_id, :outcome).count
+      failed = Job.failed.pluck(:active_job_id)
+      executions = SteamQueue::ExecutionRecord.group(:active_job_id, :outcome).count
       succeeded = executions.select { |(_, outcome), _| outcome == "succeeded" }
       assert_equal [ 1 ] * (jobs - failed.size), succeeded.values
       assert_equal failed.size, Job.count
-      if max_crashes == 1
-        assert_empty Run.group(:job_id).having("count(*) > 1").count
+      if job_class == StressJob
+        assert_empty Run.group(:active_job_id).having("count(*) > 1").count
         assert_empty failed & succeeded.keys.map(&:first)
       else
         assert_empty failed
-        assert_equal jobs, Run.distinct.count(:job_id)
+        assert_equal jobs, Run.distinct.count(:active_job_id)
       end
       recorded = executions.each_with_object(Hash.new(0)) { |((id, _), count), total| total[id] += count }
-      assert_empty Run.group(:job_id).count.select { |id, runs| runs > recorded[id] }
+      assert_empty Run.group(:active_job_id).count.select { |id, runs| runs > recorded[id] }
       assert_empty File.read(@errors.path)
       over_limit = starts_over_limit
       assert_empty over_limit, "Jobs running at the same time over their limit:\n#{over_limit.map(&:inspect).join("\n")}"
@@ -128,11 +131,11 @@ class StressTest < SteamQueue::TestCase
         "#{PRODUCERS * TRANSACTIONS * 3} jobs done, #{deaths} of #{KILLS} workers killed"
     end
 
-    def produce
+    def produce(job_class)
       TRANSACTIONS.times do
         ActiveRecord::Base.transaction do
           3.times do
-            StressJob.perform_later(rand(KEYS), rand(1..4))
+            job_class.perform_later(rand(KEYS), rand(1..4))
             sleep rand * 0.002
           end
         end

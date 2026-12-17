@@ -21,7 +21,7 @@ module SteamQueue
     attr_writer :supervisor_pid
 
     def initialize(queues: "*", threads: nil, fibers: nil, polling_interval: 0.1, shutdown_timeout: 25,
-                   heartbeat_interval: 10, alive_threshold: 60, max_crashes: 1, recurring: {})
+                   heartbeat_interval: 10, alive_threshold: 60, recurring: {})
       raise ArgumentError, "Choose either threads or fibers" if threads && fibers
       raise ArgumentError, "alive_threshold must be greater than heartbeat_interval" unless alive_threshold > heartbeat_interval
 
@@ -31,7 +31,6 @@ module SteamQueue
       @shutdown_timeout = shutdown_timeout
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
-      @max_crashes = max_crashes
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
       @next_recurring = @next_settle = @next_admission = @next_full_claim = 0
 
@@ -61,7 +60,7 @@ module SteamQueue
     # For the supervisor, which has a copy of the worker, once the process that ran it is dead
     def release_dead(crashed:)
       ProcessRecord.where(instance_id: @instance_id).ids.each do |id|
-        ProcessRecord.release(id, crashed: crashed, max_crashes: @max_crashes)
+        ProcessRecord.release(id, crashed: crashed)
       end
     end
 
@@ -90,6 +89,11 @@ module SteamQueue
 
       def orphaned?
         @supervisor_pid && ::Process.ppid != @supervisor_pid
+      end
+
+      # Whether it would always fail, e.g. because the key of the retry is too long
+      def invalid?(failure)
+        failure.is_a?(::RangeError) || failure.cause.is_a?(PG::DataException)
       end
 
       # If something fails the rest goes on: what can't be admitted must not stop what can be claimed
@@ -151,18 +155,18 @@ module SteamQueue
 
       def start(jobs)
         process_id = @process_id
-        jobs.each do |id, payload, batch_id, batch_callback|
+        jobs.each do |id, payload, batch_id, batch_callback, _priority, interruption, advanced|
           @running[[ process_id, id ]] = true
-          @pool.post { perform(id, process_id, payload, batch_id, batch_callback) }
+          @pool.post { perform(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
         end
       end
 
-      def perform(id, process_id, payload, batch_id, batch_callback)
+      def perform(id, process_id, payload, batch_id, batch_callback, interruption, advanced)
         outcome, error = :failed, ThreadKilled.new("The job killed the thread that ran it")
-        outcome, error = execute { Execution.new(id, process_id, payload, batch_id, batch_callback) }
+        outcome, error, retries = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
       ensure
         begin
-          finish(id, process_id, outcome, error && describe(error))
+          finish(id, process_id, outcome, error && describe(error), retries || [])
           @unsettled_batches[batch_id] = true if batch_id && !batch_callback
         ensure
           @running.delete([ process_id, id ])
@@ -179,7 +183,9 @@ module SteamQueue
         end
 
         left_open = OpenTransactions.discard || execution&.left_open
-        left_open && outcome != :failed ? [ :failed, OpenTransactions::LeftOpen.new ] : [ outcome, error ]
+        outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
+        # A job that fails is kept, so it must not be retried too
+        [ outcome, error, outcome == :failed ? [] : execution.retries ]
       end
 
       # PostgreSQL rejects invalid UTF-8 and null bytes
@@ -193,15 +199,19 @@ module SteamQueue
       end
 
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
-      def finish(id, process_id, outcome, error)
+      def finish(id, process_id, outcome, error, retries)
         delay = 0.1
         begin
           return if @abandoned
 
-          granted = Job.finish(id, process_id, outcome, error)
+          granted = Job.finish(id, process_id, outcome, error, retries:)
           @granted << granted if granted&.positive?
         rescue => failure
           SteamQueue.report(failure)
+          if retries.any? && invalid?(failure)
+            outcome, error, retries = :failed, describe(failure), []
+            retry
+          end
           sleep delay
           delay = [ delay * 2, 5 ].min
           retry
@@ -230,7 +240,7 @@ module SteamQueue
       end
 
       def reap
-        nil while ProcessRecord.reap(@alive_threshold, @max_crashes)
+        nil while ProcessRecord.reap(@alive_threshold)
       end
 
       # In the main loop, so that the jobs that finish at about the same time share one query.
@@ -295,7 +305,7 @@ module SteamQueue
           SteamQueue.report(error)
         end
 
-        ProcessRecord.release(@process_id, crashed: !!crashed, max_crashes: @max_crashes)
+        ProcessRecord.release(@process_id, crashed: !!crashed)
         true
       end
 

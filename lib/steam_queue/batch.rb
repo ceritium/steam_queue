@@ -130,7 +130,8 @@ module SteamQueue
     # Puts the failed jobs back in the queue. The batch finishes again, and enqueues its callbacks again, after them.
     def retry!
       transaction do
-        jobs.failed.update_all("state = CASE WHEN key IS NULL THEN #{Job.states[:ready]} ELSE #{Job.states[:arriving]} END, error = NULL, crashes = 0, process_id = NULL")
+        jobs.failed.update_all("state = CASE WHEN key IS NULL THEN #{Job.states[:ready]} ELSE #{Job.states[:arriving]} END, error = NULL, " \
+          "interruption = NULL, interrupted_by = NULL, crashes = 0, advanced = false")
           .tap { |retried| reopen if retried.positive? }
       end
     end

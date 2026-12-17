@@ -21,6 +21,23 @@ module SteamQueue
         end
     end
 
+    # Here Active Job handles the error as if it was raised in #perform, but without running any of it
+    module Interruptions
+      private
+        def _perform_job
+          execution = SteamQueue::Execution.current
+          error = execution.interruption if execution&.of?(self)
+          return super unless error
+
+          # What Active Job does with any other error
+          if execution.interrupted_after_advancing? && is_a?(ActiveJob::Continuable) && resume_errors_after_advancing?
+            resume_job(error)
+          else
+            raise error, error.message, []
+          end
+        end
+    end
+
     # A deferred job would be enqueued when the batch is already closed
     module Enqueuing
       def self.validate!(active_job)
@@ -55,7 +72,10 @@ module SteamQueue
   end
 end
 
-ActiveSupport.on_load(:active_job) { prepend SteamQueue::ActiveJobExtensions::Enqueuing }
+ActiveSupport.on_load(:active_job) do
+  prepend SteamQueue::ActiveJobExtensions::Enqueuing
+  prepend SteamQueue::ActiveJobExtensions::Interruptions
+end
 ActiveSupport.on_load(:active_job_continuable) { prepend SteamQueue::ActiveJobExtensions::Continuable }
 ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
 # Rails prepends this one later, and it would put off the jobs before they're checked

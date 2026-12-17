@@ -37,6 +37,9 @@ class ContinuationTest < SteamQueue::TestCase
     end
   end
 
+  # The signal takes a moment to arrive
+  KILL = ->(_) { ::Process.kill(:KILL, ::Process.pid); sleep }
+
   setup { ContinuableJob.hook = nil }
 
   def fork_worker(**options)
@@ -50,7 +53,17 @@ class ContinuationTest < SteamQueue::TestCase
   end
 
   def release_dead_processes
-    SteamQueue::ProcessRecord.ids.each { |id| SteamQueue::ProcessRecord.release(id, crashed: true, max_crashes: 3) }
+    SteamQueue::ProcessRecord.ids.each { |id| SteamQueue::ProcessRecord.release(id, crashed: true) }
+  end
+
+  def drain_interruptions
+    hook, ContinuableJob.hook = ContinuableJob.hook, ->(_) { raise "The job shouldn't run here" }
+    return if Job.where(advanced: true).any? || Job.where.not(interruption: nil).none?
+
+    drain
+    Job.failed.each(&:retry!)
+  ensure
+    ContinuableJob.hook = hook
   end
 
   test "a stopping worker interrupts the job, and another one resumes it" do
@@ -81,7 +94,6 @@ class ContinuationTest < SteamQueue::TestCase
     StepsJob.perform_later(5)
     ::Process.wait(fork_worker)
     release_dead_processes
-    assert_equal [ "ready", 1 ], Job.pick(:state, :crashes)
 
     ContinuableJob.hook = nil
     drain
@@ -98,6 +110,8 @@ class ContinuationTest < SteamQueue::TestCase
       ::Process.kill(:KILL, pid)
       ::Process.wait(pid)
       release_dead_processes
+      # Those that died before advancing
+      drain_interruptions
       kills += 1
       raise "Too many kills" if kills > 100
     end
@@ -142,13 +156,35 @@ class ContinuationTest < SteamQueue::TestCase
     assert_not_includes Event.names, "last"
   end
 
-  test "advancing resets the count of crashes" do
-    StepsJob.perform_later(1)
-    Job.update_all(crashes: 2)
-    seen = nil
-    ContinuableJob.hook = ->(_) { seen = Job.pick(:crashes) }
+  test "a job whose worker is killed before it advances fails" do
+    ContinuableJob.hook = KILL
+    TransactionalJob.perform_later(5)
+    ::Process.wait(fork_worker)
+    release_dead_processes
+    ContinuableJob.hook = nil
     drain
-    assert_equal 0, seen
+    assert_match(/WorkerDied/, Job.sole.error)
+    assert_empty Event.names
+
+    Job.sole.retry!
+    drain
+    assert_equal (0...5).map(&:to_s), Event.names
+  end
+
+  test "so does one that advanced only in a previous execution" do
+    reached = Thread::Queue.new
+    ContinuableJob.hook = ->(item) { reached << item; sleep 0.02 }
+    TransactionalJob.perform_later(50)
+    with_worker { reached.pop }
+    advanced = Event.count
+
+    ContinuableJob.hook = KILL
+    ::Process.wait(fork_worker)
+    release_dead_processes
+    ContinuableJob.hook = nil
+    drain
+    assert_match(/WorkerDied/, Job.sole.error)
+    assert_equal advanced, Event.count
   end
 
   test "works outside a worker" do

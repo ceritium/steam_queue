@@ -10,12 +10,21 @@ module SteamQueue
     # Deleting a job that holds a slot would leave the jobs blocked behind it waiting
     before_destroy { throw :abort if lock!.running? || (ready? && key) }
 
+    NOT_INTERRUPTED = { interruption: nil, interrupted_by: nil, crashes: 0, advanced: false }.freeze
+
     class << self
       # Only inserts: taking a lock on the key here would hold it until the caller's transaction ends.
       def enqueue_all(active_jobs, **attributes)
         return 0 if active_jobs.empty?
 
         rows = active_jobs.map { |job| attributes_for(job, **attributes) }
+        # Inside a transaction of the job, that one decides
+        if active_jobs.one? && (execution = Execution.current)&.of?(active_jobs.first) && !current_transaction.open?
+          execution.retries.concat(rows)
+          active_jobs.first.successfully_enqueued = true
+          return 1
+        end
+
         ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
         active_jobs.each do |job|
           job.provider_job_id = ids.fetch(job.job_id)
@@ -43,7 +52,13 @@ module SteamQueue
       end
 
       # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0
-      def finish(id, process_id, outcome = :succeeded, error = nil)
+      def finish(id, process_id, outcome = :succeeded, error = nil, retries: [])
+        if retries.any?
+          granted = transaction { finish(id, process_id, outcome, error).tap { |finished| insert_all!(retries) if finished } }
+          notify(retries) if granted && SteamQueue.listen_notify
+          return granted
+        end
+
         Functions.call("steam_queue_finish(?, ?, ?, ?::text, ?)", id, process_id, ExecutionRecord.outcomes.fetch(outcome), error, !!SteamQueue.keep_executions_for)
       end
 
@@ -91,7 +106,7 @@ module SteamQueue
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
-        update!(state: self.class.send(:initial_state, key), error: nil, crashes: 0, process_id: nil)
+        update!(state: self.class.send(:initial_state, key), error: nil, **NOT_INTERRUPTED)
         Batch.find_by(id: batch_id)&.reopen if batch_id && !batch_callback
       end
     end

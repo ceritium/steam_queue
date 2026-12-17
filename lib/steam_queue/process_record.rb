@@ -12,12 +12,12 @@ module SteamQueue
         where(id: id).where("last_heartbeat_at > '-infinity'").update_all("last_heartbeat_at = clock_timestamp()").positive?
       end
 
-      def release(id, crashed: false, max_crashes: 1)
-        Functions.call("steam_queue_release(?, ?, ?, ?)::text", id, crashed, max_crashes, !!SteamQueue.keep_executions_for)
+      def release(id, crashed: false)
+        Functions.call("steam_queue_release(?, ?, ?)::text", id, crashed, !!SteamQueue.keep_executions_for)
       end
 
-      def reap(alive_threshold, max_crashes)
-        Functions.call("steam_queue_reap(?::float8, ?, ?)", alive_threshold.to_f, max_crashes, !!SteamQueue.keep_executions_for)
+      def reap(alive_threshold)
+        Functions.call("steam_queue_reap(?::float8, ?)", alive_threshold.to_f, !!SteamQueue.keep_executions_for)
       end
     end
   end

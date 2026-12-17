@@ -154,9 +154,9 @@ class BatchTest < SteamQueue::TestCase
 
   test "every batch finishes once although its workers are killed" do
     batches = Integer(ENV.fetch("STRESS", 100))
-    batches.times { |i| Batch.enqueue(on_finish: RecordJob.new(i.to_s)) { ActiveJob.perform_all_later(Array.new(4) { RecordJob.new("job") }) } }
+    batches.times { |i| Batch.enqueue(on_finish: RepeatableJob.new(i.to_s)) { ActiveJob.perform_all_later(Array.new(4) { RepeatableJob.new("job") }) } }
     ActiveRecord::Base.connection_handler.clear_all_connections!
-    start = -> { fork { $stderr.reopen(File::NULL); SteamQueue::Worker.new(threads: 4, polling_interval: 0.02, heartbeat_interval: 0.2, alive_threshold: 1, max_crashes: 100).run } }
+    start = -> { fork { $stderr.reopen(File::NULL); SteamQueue::Worker.new(threads: 4, polling_interval: 0.02, heartbeat_interval: 0.2, alive_threshold: 1).run } }
     pids = Array.new(3) { start.() }
     10.times do
       sleep 0.1 + rand / 5

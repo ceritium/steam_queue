@@ -98,7 +98,7 @@ END $$;
 -- A range instead of queue = q, because only the index by queue can return it in order. With =, the planner can choose
 -- the other one, and scan all the jobs of the other queues.
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_priority int, after_id bigint, granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int) LANGUAGE plpgsql
+  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean) LANGUAGE plpgsql
   SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 #variable_conflict use_column
 DECLARE ids bigint[];
@@ -129,39 +129,42 @@ BEGIN
   RETURN QUERY
     WITH claimed AS (
       UPDATE steam_queue_jobs SET state = 3, process_id = p, started_at = clock_timestamp() WHERE id = ANY(ids)
-      RETURNING id, payload, batch_id, batch_callback, priority)
+      RETURNING id, payload, batch_id, batch_callback, priority, interruption, advanced)
     SELECT * FROM claimed ORDER BY priority, id;
 END $$;
 
 -- Returns NULL if the job no longer belongs to the process, and if not the job that got its slot, or 0.
--- The process can still finish a job that failed because it was given up for dead: it knows how the job really ended.
+-- A process given up for dead can still finish its job, unless it was retried: it knows how the job really ended.
 -- "state + 0" rules out the partial indexes: the planner can take them for empty and prefer them to the primary key,
 -- and then read every job claimed since the last vacuum.
 CREATE OR REPLACE FUNCTION steam_queue_finish(j bigint, p bigint, outcome int, err text, keep boolean) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE job record;
 BEGIN
   IF outcome = 1 THEN
-    SELECT * INTO job FROM steam_queue_jobs WHERE id = j AND process_id = p AND state + 0 IN (3, 4) FOR UPDATE;
-    UPDATE steam_queue_jobs SET state = 4, process_id = NULL, error = err WHERE id = job.id;
+    SELECT * INTO job FROM steam_queue_jobs
+      WHERE id = j AND (process_id = p AND state + 0 = 3 OR interrupted_by = p AND state + 0 IN (1, 4)) FOR UPDATE;
+    UPDATE steam_queue_jobs SET state = 4, process_id = NULL, interrupted_by = nullif(interrupted_by, p), error = err WHERE id = job.id;
   ELSE
-    DELETE FROM steam_queue_jobs WHERE id = j AND process_id = p AND state + 0 IN (3, 4) RETURNING * INTO job;
+    DELETE FROM steam_queue_jobs
+      WHERE id = j AND (process_id = p AND state + 0 = 3 OR interrupted_by = p AND state + 0 IN (1, 4)) RETURNING * INTO job;
   END IF;
   IF job.id IS NULL THEN RETURN NULL; END IF;
 
-  IF keep THEN
+  -- Failing because of an interruption isn't another execution
+  IF keep AND (job.interruption IS NULL OR job.interrupted_by = p) THEN
     INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome, error)
       VALUES (j, job.active_job_id, job.queue, job.priority, job.key, job.batch_id, p,
         coalesce(job.recorded_payload, job.payload), job.created_at, job.started_at, outcome, err);
   END IF;
   -- If it had failed, it already gave its slot
-  RETURN CASE WHEN job.state = 3 THEN steam_queue_hand_over(job.key) ELSE 0 END;
+  RETURN CASE WHEN job.state = 4 THEN 0 ELSE steam_queue_hand_over(job.key) END;
 END $$;
 
--- Takes the jobs of a process that died, or that stopped without waiting for them. They may have run in part, so they
--- fail, unless max_crashes allows to repeat them. Then they go back to ready keeping their slot.
+-- Takes the jobs of a process that died, or that stopped without waiting for them. They may have run in part, so they go
+-- back to ready, with their slot, only to raise an error in another worker. Each job decides what to do with it.
 -- Returns whether it did anything. A host that disappears can leave a transaction open with one of the jobs locked.
 -- Those are left for another time, with the process marked as dead so that it can't claim more if it comes back.
-CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, max_crashes int, keep boolean) RETURNS boolean
+CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, keep boolean) RETURNS boolean
   LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
 DECLARE ids bigint[]; job record;
 BEGIN
@@ -172,15 +175,16 @@ BEGIN
   ids := ARRAY(SELECT id FROM steam_queue_jobs WHERE process_id = p AND state = 3 FOR UPDATE SKIP LOCKED);
   INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome)
     SELECT id, active_job_id, queue, priority, key, batch_id, p, coalesce(recorded_payload, payload), created_at, started_at, CASE WHEN crashed THEN 4 ELSE 5 END
-    FROM steam_queue_jobs WHERE id = ANY(ids) AND keep;
+    FROM steam_queue_jobs WHERE id = ANY(ids) AND interruption IS NULL AND keep;
 
+  -- It may kill its workers even without running, e.g. when its arguments are loaded
   UPDATE steam_queue_jobs SET crashes = crashes + 1 WHERE id = ANY(ids) AND crashed;
-  FOR job IN SELECT id, key FROM steam_queue_jobs WHERE id = ANY(ids) AND (max_crashes = 1 OR crashed AND crashes >= max_crashes) ORDER BY key LOOP
-    UPDATE steam_queue_jobs SET state = 4, error = 'SteamQueue: the worker ' || CASE WHEN crashed THEN 'died' ELSE 'stopped' END ||
-      CASE WHEN max_crashes > 1 THEN ' ' || max_crashes || ' times' ELSE '' END || ' while running this job' WHERE id = job.id;
+  FOR job IN SELECT id, key FROM steam_queue_jobs WHERE id = ANY(ids) AND crashes >= 3 ORDER BY key LOOP
+    UPDATE steam_queue_jobs SET state = 4, process_id = NULL, error = 'SteamQueue::WorkerDied: The worker died 3 times with this job' WHERE id = job.id;
     PERFORM steam_queue_hand_over(job.key);
   END LOOP;
-  UPDATE steam_queue_jobs SET state = 1, process_id = NULL WHERE id = ANY(ids) AND state + 0 = 3;
+  UPDATE steam_queue_jobs SET state = 1, process_id = NULL, interrupted_by = coalesce(interrupted_by, p),
+    interruption = coalesce(interruption, CASE WHEN crashed THEN 4 ELSE 5 END) WHERE id = ANY(ids) AND state + 0 = 3;
 
   DELETE FROM steam_queue_processes WHERE id = p AND NOT EXISTS (SELECT FROM steam_queue_jobs WHERE process_id = p AND state = 3);
   RETURN FOUND OR ids <> '{}';
@@ -194,7 +198,7 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
 $$;
 
 -- Releases the jobs of one dead process and returns true. If there isn't any, deletes idle keys.
-CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, max_crashes int, keep boolean) RETURNS boolean LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, keep boolean) RETURNS boolean LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
 DECLARE p bigint; ks text[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
@@ -204,7 +208,7 @@ BEGIN
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
   END IF;
-  IF p IS NOT NULL AND steam_queue_release(p, true, max_crashes, keep) THEN RETURN true; END IF;
+  IF p IS NOT NULL AND steam_queue_release(p, true, keep) THEN RETURN true; END IF;
 
   -- Checked again once locked: a job may have been admitted after the first snapshot.
   SELECT array_agg(key) INTO ks FROM (

@@ -94,7 +94,7 @@ class LostJobsTest < SteamQueue::TestCase
     SecretJob.perform_later("a\0b")
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
-    ProcessRecord.release(process_id, crashed: true, max_crashes: 3)
+    ProcessRecord.release(process_id, crashed: true)
     assert_equal %w[ ready ], states
     assert_not SteamQueue::ExecutionRecord.last.payload.key?("arguments")
   end
@@ -120,7 +120,7 @@ class LostJobsTest < SteamQueue::TestCase
     KillerJob.perform_later
     worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02, heartbeat_interval: 0.1)
     assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
-    assert_includes [ [ "ready", 1 ], [ "failed", 0 ] ], Job.pick(:state, :crashes)
+    assert_includes [ [ "ready", 4 ], [ "failed", nil ] ], Job.pick(:state, :interruption)
     assert_equal 0, ProcessRecord.count
   end
 
@@ -155,7 +155,7 @@ class LostJobsTest < SteamQueue::TestCase
   end
 
   test "a job left locked by its dead worker doesn't hold back its other jobs" do
-    3.times { |i| RecordJob.perform_later(i.to_s) }
+    3.times { |i| RepeatableJob.perform_later(i.to_s) }
     process_id = register
     Job.claim(process_id, [ "*" ], 3)
     die(process_id)
@@ -163,7 +163,7 @@ class LostJobsTest < SteamQueue::TestCase
     locked, unlock = Thread::Queue.new, Thread::Queue.new
     transaction = Thread.new { Job.transaction { Job.lock.find(1); locked << true; unlock.pop } }
     locked.pop
-    with_worker(heartbeat_interval: 0.1, alive_threshold: 30, max_crashes: 2) do
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30) do
       wait_until(5) { Event.count == 2 }
       unlock << true
       wait_until(5) { Event.count == 3 }
@@ -183,7 +183,7 @@ class LostJobsTest < SteamQueue::TestCase
     with_worker(heartbeat_interval: 0.1, alive_threshold: 30) { wait_until(5) { Event.any? && Job.running.none? } }
 
     assert_equal 1, Event.count
-    assert_equal [ "failed", "SteamQueue: the worker died while running this job" ], Job.pick(:state, :error)
+    assert_equal [ "failed", "SteamQueue::WorkerDied: The worker died while running this job\n" ], Job.pick(:state, :error)
     Job.sole.retry!
     drain
     assert_equal 2, Event.count
@@ -195,10 +195,43 @@ class LostJobsTest < SteamQueue::TestCase
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
     ProcessRecord.release(process_id, crashed: true)
-    assert_equal %w[ failed ready blocked ], states
+    assert_equal %w[ ready blocked blocked ], states
     assert Job.finish(1, process_id)
     assert_equal %w[ ready blocked ], states
     assert_equal %w[ crashed succeeded ], SteamQueue::ExecutionRecord.order(:id).pluck(:outcome)
+  end
+
+  test "a retry isn't enqueued if the worker dies before finishing the job" do
+    RepeatableJob.perform_later("a")
+    3.times do |i|
+      process_id = register
+      id, payload, batch_id, batch_callback, _, interruption, advanced = Job.claim(process_id, [ "*" ], 1).sole
+      # Handles the interruption, and dies
+      SteamQueue::Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced).perform if i == 1
+      ProcessRecord.release(process_id, crashed: true) if i < 2
+      Job.finish(id, process_id) if i == 2
+    end
+    assert_empty Job.all
+  end
+
+  test "a worker given up for dead can't retry a job that was already retried" do
+    RepeatableJob.perform_later("a")
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    ProcessRecord.release(process_id, crashed: true)
+    drain
+    assert_nil Job.finish(1, process_id, :retried, nil, retries: [ { active_job_id: "x", queue: "default", state: :ready, payload: {} } ])
+    assert_empty Job.all
+    assert_equal [ "a" ], Event.names
+  end
+
+  test "a job whose retry can't be enqueued fails" do
+    id = RecordJob.perform_later("a").provider_job_id
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    worker = SteamQueue::Worker.new
+    worker.send(:finish, id, process_id, :retried, nil, [ { active_job_id: "x", queue: "q" * 300, state: :ready, payload: {} } ])
+    assert_match(/ValueTooLong/, Job.failed.sole.error)
   end
 
   test "once it's retried, the worker given up for dead can't finish it" do
@@ -206,6 +239,8 @@ class LostJobsTest < SteamQueue::TestCase
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
     ProcessRecord.release(process_id, crashed: true)
+    drain
+    assert Job.sole.failed?
     Job.sole.retry!
     assert_nil Job.finish(1, process_id)
     assert_equal %w[ ready ], states
@@ -217,7 +252,7 @@ class LostJobsTest < SteamQueue::TestCase
     Job.claim(process_id, [ "*" ], 1)
     Job.transaction do
       Job.lock.find(1)
-      Thread.new { ProcessRecord.release(process_id, crashed: true, max_crashes: 3) }.join
+      Thread.new { ProcessRecord.release(process_id, crashed: true) }.join
     end
     assert_not ProcessRecord.heartbeat(process_id)
     assert_empty Job.claim(process_id, [ "*" ], 5)
@@ -228,7 +263,7 @@ class LostJobsTest < SteamQueue::TestCase
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
     ProcessRecord.delete_all
-    with_worker(heartbeat_interval: 0.1, max_crashes: 2) { wait_until(5) { Event.any? } }
+    with_worker(heartbeat_interval: 0.1) { wait_until(5) { Job.failed.any? } }
   end
 
   test "dead workers' jobs are recovered even if other maintenance fails" do
@@ -237,7 +272,7 @@ class LostJobsTest < SteamQueue::TestCase
     Job.claim(process_id, [ "*" ], 1)
     die(process_id)
     stub(SteamQueue::Batch, :sweep, -> { raise "broken" }) do
-      with_worker(heartbeat_interval: 0.1, max_crashes: 2) { wait_until(5) { Event.any? } }
+      with_worker(heartbeat_interval: 0.1) { wait_until(5) { Job.failed.any? } }
     end
   end
 
@@ -266,7 +301,7 @@ class LostJobsTest < SteamQueue::TestCase
       sleep 1.5
       down = false
       sleep 1
-      assert_equal [ [ "running", other, 0 ] ], Job.pluck(:state, :process_id, :crashes)
+      assert_equal [ [ "running", other, nil ] ], Job.pluck(:state, :process_id, :interruption)
     ensure
       other_thread.kill
       worker.stop
