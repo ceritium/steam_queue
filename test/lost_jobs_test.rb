@@ -604,6 +604,14 @@ class LostJobsTest < SteamQueue::TestCase
     assert_equal 1, Job.count
   end
 
+  test "the app can end a transaction with SQL, as some migrations do" do
+    Event.transaction do
+      Event.create!(name: "a")
+      Event.with_connection { |connection| connection.execute("COMMIT") }
+    end
+    assert_equal 1, Event.count
+  end
+
   class SettingJob < ApplicationJob
     def perform(sql) = ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
   end

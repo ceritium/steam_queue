@@ -16,15 +16,24 @@ module SteamQueue
       raise
     end
 
+    def begin_db_transaction = super.tap { remember_backend }
+    def begin_isolated_db_transaction(...) = super.tap { remember_backend }
+
     # If an error of the connection is rescued inside the transaction, Active Record connects again only to commit, and takes
-    # everything that was lost for committed.
+    # everything that was lost for committed. It's the same connection if the app ended the transaction with SQL.
     def commit_db_transaction
-      if @raw_connection.nil? || @raw_connection.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
+      lost = @raw_connection.nil? || @raw_connection.transaction_status == PG::PQTRANS_UNKNOWN
+      if lost || (@steam_queue_backend && @steam_queue_backend != @raw_connection.backend_pid)
         raise ActiveRecord::ConnectionFailed, "The connection was lost inside the transaction"
       end
 
       super
     end
+
+    private
+      def remember_backend
+        @steam_queue_backend = @raw_connection&.backend_pid
+      end
   end
 end
 
