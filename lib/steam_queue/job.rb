@@ -74,7 +74,7 @@ module SteamQueue
           execution = Execution.current
           execution = nil unless active_jobs.one? && execution&.of?(active_jobs.first)
           # Inside a transaction of the job, that one decides
-          current_transaction.after_rollback { execution.undo_retry } if execution && current_transaction.open?
+          execution.retried_in(current_transaction) if execution && current_transaction.open?
           if execution && !current_transaction.open?
             # They're inserted later, when the job can't rescue an error anymore
             ActiveSupport::JSON.encode(rows)
@@ -106,7 +106,7 @@ module SteamQueue
           {
             active_job_id: active_job.job_id, queue: active_job.queue_name || "default", priority: active_job.priority || 0,
             key: key, key_limit: limit, run_at: scheduled_at, payload: data, state: initial_state(key, scheduled_at),
-            recorded_payload: recorded ? nil : data.except("arguments"),
+            recorded_payload: recorded ? nil : data.except("arguments"), crashes: retried ? retried.crashes : 0,
             batch_id: batch_id || (join_open_batch unless retried), batch_callback: batch_callback
           }
         end

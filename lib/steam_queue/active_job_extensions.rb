@@ -8,9 +8,10 @@ module SteamQueue
         super
       end
 
-      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it
+      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it. Not inside a
+      # transaction of another database, which could still be rolled back.
       def step(...)
-        super.tap { steam_queue_checkpoint }
+        super.tap { steam_queue_checkpoint if (ActiveRecord.all_open_transactions - [ SteamQueue::Job.with_connection(&:current_transaction) ]).empty? }
       end
 
       private
@@ -22,8 +23,9 @@ module SteamQueue
         def resume_job(exception)
           execution = SteamQueue::Execution.current
           # And if the job runs in a transaction, resuming it would commit what it did since it advanced, and then do it again.
-          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && (SteamQueue::Job.current_transaction.open? || !execution.advanced?)
+          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && (ActiveRecord.all_open_transactions.any? || !execution.advanced?)
 
+          execution.resumed = true if execution&.of?(self)
           super
           return unless execution&.of?(self)
           raise exception unless successfully_enqueued?

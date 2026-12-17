@@ -334,9 +334,10 @@ module SteamQueue
       # Claims that committed but whose response never arrived, e.g. because the connection dropped. Only those made before the
       # heartbeat, as the server can run this query late, if its connection dropped too.
       def release_lost_claims
+        heartbeat = ProcessRecord.where(id: @process_id).pick(Arel.sql("last_heartbeat_at::text"))
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
         lost = Job.running.where(process_id: @process_id).where.not(id: running_ids)
-          .where("started_at < (SELECT last_heartbeat_at FROM steam_queue_processes WHERE id = process_id)").lock("FOR UPDATE SKIP LOCKED")
+          .where("started_at < ?::timestamptz", heartbeat).lock("FOR UPDATE SKIP LOCKED")
         Job.where(id: lost.select(:id)).update_all(state: :ready, process_id: nil)
       end
 

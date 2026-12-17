@@ -15,6 +15,16 @@ module SteamQueue
       end
       raise
     end
+
+    # If an error of the connection is rescued inside the transaction, Active Record connects again only to commit, and takes
+    # everything that was lost for committed.
+    def commit_db_transaction
+      if @raw_connection.nil? || @raw_connection.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
+        raise ActiveRecord::ConnectionFailed, "The connection was lost inside the transaction"
+      end
+
+      super
+    end
   end
 end
 

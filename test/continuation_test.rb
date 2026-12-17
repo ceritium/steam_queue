@@ -162,6 +162,61 @@ class ContinuationTest < SteamQueue::TestCase
     assert_empty Event.all
   end
 
+  class PoisonJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+
+    def perform
+      step(:items, start: 1) do |step|
+        (step.cursor..10).each do |item|
+          ::Process.kill(:KILL, ::Process.pid) if item == 9
+          step.advance!
+        end
+      end
+    end
+  end
+
+  test "a job that kills every worker that resumes it fails at the third one" do
+    PoisonJob.perform_later
+    deaths = 0
+    until Job.failed.any?
+      ::Process.wait(fork_worker)
+      release_dead_processes
+      raise "Too many deaths" if (deaths += 1) > 5
+    end
+    assert_equal 3, deaths
+    assert_match(/died 3 times/, Job.sole.error)
+  end
+
+  class OtherDatabase < ActiveRecord::Base
+    self.abstract_class = true
+  end
+
+  class OtherDatabaseJob < ApplicationJob
+    include ActiveJob::Continuable
+
+    def perform
+      OtherDatabase.transaction do
+        step(:payments) { }
+        ContinuableJob.hook.call(SteamQueue::Job.sole.payload["continuation"])
+      end
+      raise "boom"
+    end
+  end
+
+  test "a step isn't saved inside a transaction of another database" do
+    OtherDatabase.establish_connection(ActiveRecord::Base.connection_db_config.configuration_hash)
+    saved = []
+    ContinuableJob.hook = ->(progress) { saved << progress }
+    OtherDatabaseJob.resume_options = { wait: 1.hour }
+    OtherDatabaseJob.perform_later
+    with_worker { wait_until { Job.scheduled.any? } }
+    assert_equal [ { "completed" => [] } ], saved
+    assert_equal [ "payments" ], Job.sole.payload.dig("continuation", "completed")
+  ensure
+    OtherDatabase.remove_connection
+  end
+
   class CursorJob < ApplicationJob
     include ActiveJob::Continuable
     self.resume_options = { wait: 0 }
@@ -196,8 +251,9 @@ class ContinuationTest < SteamQueue::TestCase
       ::Process.kill(:KILL, pid)
       ::Process.wait(pid)
       release_dead_processes
-      # Those that died before advancing
+      # Those that died before advancing, or three times in a row
       drain_interruptions
+      Job.failed.each(&:retry!)
       kills += 1
       raise "Too many kills" if kills > 100
     end

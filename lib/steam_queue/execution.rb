@@ -8,6 +8,8 @@ module SteamQueue
 
     # Whether the job left a transaction open
     attr_accessor :left_open
+    # Whether a continuation is resumed, instead of retried as the job says
+    attr_writer :resumed
     attr_reader :id, :process_id, :batch_id, :batch_callback, :outcome, :error
     # The rows of the retries of this job. They're inserted when it finishes, in the same transaction: if the worker died in
     # between, there would be two copies of the job.
@@ -37,18 +39,25 @@ module SteamQueue
       # A retry that was aborted
       return if @outcome == :failed
 
-      @outcome, @error, @retry_undone = outcome, error, false
+      @outcome, @error = outcome, error
     end
 
-    # The job was retried in a transaction that was rolled back
-    def undo_retry
-      @retry_undone = true
+    # The job was retried in a transaction. If it's rolled back, or its connection is lost, so is the retry.
+    def retried_in(transaction)
+      @retry_unconfirmed = true
+      transaction.after_commit { @retry_unconfirmed = false }
+    end
+
+    # Those of a continuation that kills each worker that resumes it, which fails at the third one. A job with a retry_on
+    # says itself how many times.
+    def crashes
+      @resumed && interruption.is_a?(WorkerDied) ? Job.where(id: id).pick(:crashes).to_i : 0
     end
 
     def perform
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = self
       ActiveJob::Base.execute(@data.merge("provider_job_id" => id))
-      fail_without_retry if @retry_undone
+      fail_without_retry if @retry_unconfirmed && @retries.empty? && @outcome.in?(%i[ retried interrupted ])
     ensure
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = nil
     end
@@ -100,8 +109,8 @@ module SteamQueue
     end
 
     private
-      # Unless the connection was lost in the commit, and it was done
       def fail_without_retry
+        # The commit whose connection was lost may have been done
         return if Job.where(active_job_id: @data["job_id"]).where.not(id: id).exists?
 
         @outcome, @error = :failed, ActiveJob::EnqueueError.new("The job was retried in a transaction that was rolled back")

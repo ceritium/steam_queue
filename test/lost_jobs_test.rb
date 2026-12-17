@@ -537,6 +537,18 @@ class LostJobsTest < SteamQueue::TestCase
     ActiveRecord::Base.release_connection
   end
 
+  test "a transaction whose connection was lost isn't taken for committed" do
+    assert_raises(ActiveRecord::ConnectionFailed) do
+      Event.transaction do
+        RecordJob.perform_later("a")
+        Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") } rescue nil
+      end
+    end
+    assert_equal 0, Job.count
+    Event.transaction { RecordJob.perform_later("b") }
+    assert_equal 1, Job.count
+  end
+
   class SettingJob < ApplicationJob
     def perform(sql) = ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
   end
@@ -625,6 +637,22 @@ class LostJobsTest < SteamQueue::TestCase
       assert_equal [ "attempt 1", "attempt 1", "attempt 2" ], Event.names
       Event.delete_all
     end
+  end
+
+  class LostCommitJob < ApplicationJob
+    def perform
+      Event.transaction do
+        retry_job
+        Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") rescue nil }
+      end
+    rescue ActiveRecord::ActiveRecordError
+    end
+  end
+
+  test "a job that's retried in a transaction whose connection is lost fails" do
+    LostCommitJob.perform_later
+    drain
+    assert_match(/rolled back/, Job.sole.error)
   end
 
   test "a retry whose transaction was committed isn't lost even if the response was" do

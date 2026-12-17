@@ -7,8 +7,8 @@ module SteamQueue
     # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
     TAKEOVER_AFTER = 60
     SYNC_RETRY_INTERVAL = 10
-    # How many there are until a cron starts over
-    CYCLES = { "s" => 60, "m" => 60, "h" => 24, "d" => 1, "mo" => 12 }
+    # How many there are in each field of a cron until it starts over, from the last one: weekday, month, day, hour, minute, second
+    CYCLES = [ 7, 12, 1, 24, 60, 60 ]
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
@@ -70,25 +70,28 @@ module SteamQueue
 
     private
       def build(key, options)
-        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless valid_schedule?(options[:schedule].to_s)
+        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless valid_schedule?(options[:schedule].to_s.strip)
 
         job_class = options[:class].to_s.safe_constantize
         raise ArgumentError, "Recurring task #{key} needs the class of a job, got #{options[:class].inspect}" unless job_class.respond_to?(:perform_later)
 
         arguments = Array.wrap(options[:args]).dup
         keywords = arguments.extract_options!.symbolize_keys
-        Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s)
+        Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s.strip)
       end
 
       # In a cron, "every 90 minutes" is every hour, and "every 10 days" is also the 31st and the 1st. Fugit takes only the first
       # time of "every day at 8:15 and 17:30", and the hours of "every 2 hours and 30 minutes".
       def valid_schedule?(schedule)
-        return false if schedule.match?(/\Aevery \d+ ?[a-z]+ and /i)
+        # Fugit would choose a random time after each run, even one later the same day
+        return false if schedule.include?("~") || schedule.match?(/every\s+\d+\s*[a-z]+\s+and\s+\d/i)
 
-        count, unit = schedule.match(/\Aevery (\d+) ?(s|mo|m|h|d)/i)&.captures
-        return false if count && (count.to_i.zero? || CYCLES.fetch(unit.downcase) % count.to_i != 0)
+        cron = Fugit.parse(schedule, multi: :fail)
+        return false unless cron.is_a?(Fugit::Cron)
+        return true if cron.original == schedule
 
-        Fugit.parse(schedule, multi: :fail).is_a?(Fugit::Cron)
+        fields = cron.original.split.grep_v(/[a-z]/i).reverse
+        fields.zip(CYCLES).all? { |field, size| (every = field[/\*\/(\d+)/, 1]&.to_i).nil? || (every.positive? && (size % every).zero?) }
       rescue ArgumentError
         false
       end
@@ -139,7 +142,7 @@ module SteamQueue
       end
 
       def next_time(schedule, from)
-        cron = Fugit.parse(schedule)
+        cron = Fugit.parse(schedule.strip)
         # Fugit would take it from the environment
         cron = Fugit::Cron.parse("#{cron.original} #{(Time.zone || Time.find_zone!("UTC")).tzinfo.name}") unless cron.timezone
 

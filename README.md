@@ -246,7 +246,7 @@ end
 - How long a worker waits for its jobs before it stops is the [`shutdown_timeout`](#stopping).
 - A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).
 - The job keeps its concurrency slot until a worker of its queue handles the error.
-- [Continuations](#continuations) that advanced since they last started are resumed without a `retry_on`, as Active Job does with any other error. Set `self.resume_errors_after_advancing = false` to turn it off.
+- [Continuations](#continuations) that advanced since they last started are resumed without a `retry_on`, as Active Job does with any other error, up to the third worker in a row that dies with them. Set `self.resume_errors_after_advancing = false` to turn it off.
 
 ## History
 

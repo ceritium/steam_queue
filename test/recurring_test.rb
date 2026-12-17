@@ -100,6 +100,11 @@ class RecurringTest < SteamQueue::TestCase
     ENV["TZ"] = original
   end
 
+  test "a schedule can be a block of YAML" do
+    recurring(schedule: "0 3 * * *\n").tap(&:sync).tap { miss_runs }.enqueue_due
+    assert_equal 1, Job.count
+  end
+
   test "passes arguments, queue and priority" do
     recurring(class: "RecurringTest::KeywordsJob", args: [ [ 1, 2 ], { "name" => "x" } ], queue: "low", priority: 7).tap(&:sync).tap { miss_runs }.enqueue_due
     assert_equal [ [ "low", 7 ] ], Job.pluck(:queue, :priority)
@@ -112,10 +117,10 @@ class RecurringTest < SteamQueue::TestCase
     assert_raises(ArgumentError) { recurring(class: "Missing") }
     # Fugit would run these at other times
     [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours", "every 45 minutes", "every 10 days", "every 5 months",
-      "every 18 months", "every 2 hours and 30 minutes" ].each do |schedule|
+      "every 18 months", "every 2 hours and 30 minutes", "every  90 minutes", "at 5pm every 2 days", "0 0~5 * * *" ].each do |schedule|
       assert_raises(ArgumentError, schedule) { recurring(schedule:) }
     end
-    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *" ].each { |schedule| recurring(schedule:) }
+    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *", "every 15 minutes from monday to friday", "every 2 hours Europe/Madrid" ].each { |schedule| recurring(schedule:) }
   end
 
   test "a task that can't be enqueued doesn't keep the worker from starting" do
