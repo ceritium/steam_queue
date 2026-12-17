@@ -44,11 +44,24 @@ module SteamQueue
         Functions.call("steam_queue_admit(?)", batch_size)
       end
 
-      # Only jobs after a [ priority, id ], if given, and those with the ids in granted
-      def claim(process_id, queues, limit, after: nil, granted: [])
-        after ||= [ MINIMUM_PRIORITY, 0 ]
-        sql = sanitize_sql([ "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ?, ?, ?, ARRAY[?]::bigint[])", process_id, queues, limit, *after, granted ])
+      # From the first queues, and from the next ones if there aren't enough. Those grouped in an array are mixed by priority.
+      # If given, after has the [ priority, id ] of the last job claimed from each queue, and the queues without one are
+      # skipped. The jobs with the ids in granted are claimed even if they're before it.
+      def claim(process_id, queues, limit, after: Hash.new([ MINIMUM_PRIORITY, 0 ]), granted: [])
+        ranks = queues.flat_map.with_index { |names, rank| Array(names).map { |name| [ name, rank ] } }
+        return [] if ranks.empty?
+
+        names = ranks.map(&:first)
+        sql = sanitize_sql([
+          "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ARRAY[?]::int[], ?, ARRAY[?]::int[], ARRAY[?]::bigint[], ARRAY[?]::bigint[])",
+          process_id, names, ranks.map(&:last), limit, names.map { |name| after[name]&.first }, names.map { |name| after[name]&.last }, granted
+        ])
         with_connection { |connection| connection.select_rows(sql, "SteamQueue Claim") }
+      end
+
+      # Those with jobs ready
+      def queue_names
+        with_connection { |connection| connection.uncached { connection.select_values("SELECT * FROM steam_queue_names()", "SteamQueue") } }
       end
 
       # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0

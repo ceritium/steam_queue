@@ -126,7 +126,7 @@ class ConcurrencyTest < SteamQueue::TestCase
   test "claims a job that got a slot even if it's before the last one claimed" do
     enqueue 1, 1
     Job.finish(claim.first, @process_id)
-    after = [ 0, 100 ]
+    after = Hash.new([ 0, 100 ])
     assert_empty Job.claim(@process_id, [ "*" ], 5, after: after)
     assert_empty Job.claim(@process_id, [ "mailers" ], 5, after: after, granted: [ 2 ])
     assert_equal [ 2 ], Job.claim(@process_id, [ "default" ], 5, after: after, granted: [ 1, 2 ]).map(&:first)

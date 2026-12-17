@@ -21,6 +21,7 @@ module SteamQueue
   autoload :Pool, "steam_queue/pool"
   autoload :ThreadPool, "steam_queue/thread_pool"
   autoload :FiberPool, "steam_queue/fiber_pool"
+  autoload :Queues, "steam_queue/queues"
   autoload :Recurring, "steam_queue/recurring"
   autoload :Configuration, "steam_queue/configuration"
   autoload :Supervisor, "steam_queue/supervisor"

@@ -1,0 +1,6 @@
+class UpgradeSteamQueueTo2 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    change_table_comment :steam_queue_jobs, from: "SteamQueue 1", to: "SteamQueue 2"
+    reversible { |direction| direction.up { SteamQueue::Functions.install } }
+  end
+end

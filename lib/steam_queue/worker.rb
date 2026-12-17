@@ -25,8 +25,10 @@ module SteamQueue
       raise ArgumentError, "Choose either threads or fibers" if threads && fibers
       raise ArgumentError, "alive_threshold must be greater than heartbeat_interval" unless alive_threshold > heartbeat_interval
 
-      @queues = Array(queues).map(&:to_s)
-      @queues = [ "*" ] if @queues.include?("*")
+      @queues = Queues.new(queues)
+      @groups = []
+      # The priority and id of the last job claimed from each queue
+      @last_claimed = {}
       @polling_interval = polling_interval
       @shutdown_timeout = shutdown_timeout
       @heartbeat_interval = heartbeat_interval
@@ -66,7 +68,7 @@ module SteamQueue
     end
 
     def to_s
-      "#{@pool.size} #{@pool.class.name.demodulize.delete_suffix("Pool").downcase}s, queues: #{@queues.join(",")}"
+      "#{@pool.size} #{@pool.class.name.demodulize.delete_suffix("Pool").downcase}s, queues: #{@queues}"
     end
 
     private
@@ -146,7 +148,7 @@ module SteamQueue
         backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
       end
 
-      # Continues after the last job it claimed, and starts over from time to time in case there are new ones before it.
+      # Continues after the last job it claimed from each queue, and starts over from time to time in case there are new ones before it.
       # The jobs that got the slot of one that finished here are often before it, but their ids are known.
       def claim
         capacity = @pool.available
@@ -155,16 +157,21 @@ module SteamQueue
         @granted_ids << @granted.pop until @granted.empty?
         if now >= @next_full_claim
           @granted_ids.clear
-          jobs = backing_off(->(time) { @next_full_claim = time }) { Job.claim(@process_id, @queues, capacity) }
-          @last_claimed = nil if jobs.any?
-        elsif @last_claimed
-          jobs = SteamQueue.silence { Job.claim(@process_id, @queues, capacity, after: @last_claimed, granted: @granted_ids) }
+          jobs = backing_off(->(time) { @next_full_claim = time }) do
+            @groups = @queues.groups(@last_claimed.keys - [ "*" ])
+            Job.claim(@process_id, @groups, capacity)
+          end
+          @last_claimed.clear if jobs.any?
+        elsif @last_claimed.any?
+          jobs = SteamQueue.silence { Job.claim(@process_id, @groups, capacity, after: @last_claimed, granted: @granted_ids) }
           @granted_ids = jobs.size == capacity ? (@granted_ids - jobs.map(&:first)).last(MAX_GRANTED) : []
         else
           return
         end
         start(jobs)
-        @last_claimed = [ @last_claimed, jobs.last&.values_at(4, 0) ].compact.max
+        jobs.each do |job|
+          [ job.last, "*" ].each { |queue| @last_claimed[queue] = [ @last_claimed[queue], job.values_at(4, 0) ].compact.max }
+        end
       end
 
       def start(jobs)

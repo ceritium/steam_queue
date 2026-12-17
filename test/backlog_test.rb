@@ -46,8 +46,8 @@ class BacklogTest < SteamQueue::TestCase
       insert :ready
       process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
       last = Job.claim(process_id, [ "*" ], 10_000).last.values_at(4, 0)
-      [ [ "*" ], [ "mailers", "default" ] ].each do |queues|
-        assert_reads_few_rows { assert_operator Job.claim(process_id, queues, 5, after: last).first.first, :>, last.last }
+      [ [ "*" ], [ "mailers", "default" ], [ [ "mailers", "default" ] ], [ "mailers", "*" ] ].each do |queues|
+        assert_reads_few_rows { assert_operator Job.claim(process_id, queues, 5, after: Hash.new(last)).first.first, :>, last.last }
       end
       assert_reads_few_rows { assert Job.finish(last.last, process_id) }
     end
@@ -58,9 +58,9 @@ class BacklogTest < SteamQueue::TestCase
       insert :blocked, key: "'k'", key_limit: 1
       SteamQueue.set_limit("k", 1)
       process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
-      after, next_id = nil, 1
+      after, next_id = [ 0, 0 ], 1
       run = proc do
-        id, priority = Job.claim(process_id, [ "*" ], 1, after: after, granted: [ next_id ]).sole.values_at(0, 4)
+        id, priority = Job.claim(process_id, [ "*" ], 1, after: Hash.new(after), granted: [ next_id ]).sole.values_at(0, 4)
         after, next_id = [ priority, id ], Job.finish(id, process_id)
       end
       3000.times(&run)

@@ -91,47 +91,75 @@ BEGIN
   RETURN greatest(due, cardinality(ids));
 END $$;
 
--- Locks the process so that a pruned one can't claim. Claims from every queue if qs is {*}.
--- Skips the jobs up to a priority and id, except the ones in granted, as finding the first one means reading all the
--- claimed ones not yet vacuumed.
--- With several queues it locks up to n jobs of each for a moment, to choose among them without scanning the rest.
+-- The queues with jobs ready, jumping from each one to the next in the index
+CREATE OR REPLACE FUNCTION steam_queue_names() RETURNS SETOF text LANGUAGE plpgsql STABLE
+  SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+DECLARE q text := '';
+BEGIN
+  LOOP
+    SELECT queue INTO q FROM steam_queue_jobs WHERE state = 1 AND queue > q ORDER BY queue LIMIT 1;
+    EXIT WHEN q IS NULL;
+    RETURN NEXT q;
+  END LOOP;
+END $$;
+
+-- Locks the process so that a pruned one can't claim.
+-- Takes the jobs of the queues with rank 0, which are the first in the array, and goes on to the next rank only if there aren't enough. The queues
+-- with the same rank are mixed by priority. * is every queue.
+-- Skips the jobs of each queue up to a priority and id, except the ones in granted, as finding the first one means reading
+-- all the claimed ones not yet vacuumed. If the priority is null it skips the queue.
+-- With several queues in a rank it locks up to n jobs of each for a moment, to choose among them without scanning the rest.
 -- A range instead of queue = q, because only the index by queue can return it in order. With =, the planner can choose
 -- the other one, and scan all the jobs of the other queues.
-CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_priority int, after_id bigint, granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean) LANGUAGE plpgsql
-  SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n int, after_priorities int[], after_ids bigint[], granted bigint[])
+  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean, queue varchar)
+  LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 #variable_conflict use_column
-DECLARE ids bigint[];
+DECLARE ids bigint[] := '{}'; missing int; star int := array_position(qs, '*');
 BEGIN
   PERFORM FROM steam_queue_processes WHERE id = p AND last_heartbeat_at > '-infinity' FOR KEY SHARE;
   IF NOT FOUND THEN RETURN; END IF;
 
-  IF qs = '{*}' THEN
-    ids := ARRAY(
-      SELECT id FROM steam_queue_jobs WHERE state = 1 AND (priority, id) > (after_priority, after_id)
-      ORDER BY priority, id LIMIT n FOR UPDATE SKIP LOCKED);
-  ELSE
-    ids := ARRAY(
-      SELECT j.id FROM unnest(qs) q CROSS JOIN LATERAL (
-        SELECT i.id, i.priority FROM steam_queue_jobs i
-        WHERE i.state = 1 AND (i.queue, i.priority, i.id) > (q, after_priority, after_id) AND i.queue <= q
-        ORDER BY i.queue, i.priority, i.id LIMIT n FOR UPDATE SKIP LOCKED) j
-      ORDER BY j.priority, j.id LIMIT n);
-  END IF;
+  FOR r IN 0..ranks[cardinality(ranks)] LOOP
+    missing := n - cardinality(ids);
+    EXIT WHEN missing <= 0;
+    IF r = ranks[star] THEN
+      CONTINUE WHEN after_priorities[star] IS NULL;
+      ids := ids || ARRAY(
+        SELECT id FROM steam_queue_jobs WHERE state = 1 AND (priority, id) > (after_priorities[star], after_ids[star]) AND id <> ALL(ids)
+        ORDER BY priority, id LIMIT missing FOR UPDATE SKIP LOCKED);
+    ELSE
+      ids := ids || ARRAY(
+        SELECT j.id FROM unnest(qs, ranks, after_priorities, after_ids) q(name, rank, after_priority, after_id) CROSS JOIN LATERAL (
+          SELECT i.id, i.priority FROM steam_queue_jobs i
+          WHERE i.state = 1 AND (i.queue, i.priority, i.id) > (q.name, q.after_priority, q.after_id) AND i.queue <= q.name
+          ORDER BY i.queue, i.priority, i.id LIMIT missing FOR UPDATE SKIP LOCKED) j
+        WHERE q.rank = r AND q.after_priority IS NOT NULL
+        ORDER BY j.priority, j.id LIMIT missing);
+    END IF;
+  END LOOP;
 
   IF granted <> '{}' THEN
     ids := ids || ARRAY(
-      SELECT id FROM steam_queue_jobs WHERE id = ANY(granted) AND state + 0 = 1 AND (qs = '{*}' OR queue = ANY(qs))
+      SELECT id FROM steam_queue_jobs WHERE id = ANY(granted) AND state + 0 = 1 AND (star IS NOT NULL OR queue = ANY(qs))
       FOR UPDATE SKIP LOCKED);
-    ids := ARRAY(SELECT id FROM steam_queue_jobs WHERE id = ANY(ids) GROUP BY id ORDER BY priority, id LIMIT n);
+    ids := ARRAY(SELECT id FROM steam_queue_jobs WHERE id = ANY(ids)
+      ORDER BY coalesce(ranks[array_position(qs, queue::text)], ranks[star]), priority, id LIMIT n);
   END IF;
 
   RETURN QUERY
     WITH claimed AS (
       UPDATE steam_queue_jobs SET state = 3, process_id = p, started_at = clock_timestamp() WHERE id = ANY(ids)
-      RETURNING id, payload, batch_id, batch_callback, priority, interruption, advanced)
-    SELECT * FROM claimed ORDER BY priority, id;
+      RETURNING id, payload, batch_id, batch_callback, priority, interruption, advanced, queue)
+    SELECT * FROM claimed ORDER BY array_position(ids, id);
 END $$;
+
+-- For the workers with version 1, during a deploy
+CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_priority int, after_id bigint, granted bigint[])
+  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean) LANGUAGE sql AS $$
+  SELECT id, payload, batch_id, batch_callback, priority, interruption, advanced FROM steam_queue_claim(p, qs, array_fill(0, ARRAY[cardinality(qs)]), n,
+    array_fill(after_priority, ARRAY[cardinality(qs)]), array_fill(after_id, ARRAY[cardinality(qs)]), granted)
+$$;
 
 -- Returns NULL if the job no longer belongs to the process, and if not the job that got its slot, or 0.
 -- A process given up for dead can still finish its job, unless it was retried: it knows how the job really ended.

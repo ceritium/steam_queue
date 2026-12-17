@@ -60,6 +60,21 @@ Each worker then keeps one more connection, outside the pool. Polling remains as
 
 The notification is sent after the commit, as an extra query, because `NOTIFY` inside a transaction serializes commits across the server.
 
+### Queues
+
+```yaml
+workers:
+  - queues: [ critical, mailers_*, "*" ]  # in this order
+  - queues: [ "*", -llm, -*_slow ]        # all but these
+```
+
+- A worker takes jobs from a queue only if the ones before it in the list have none ready. If those are never empty the last ones never run, so give them another worker.
+- `*` stands for any text, anywhere in the name. On its own it's every queue. Quote the names that start with it, which YAML would reject.
+- The queues that start with `-` are left out, wherever they are in the list.
+- The queues that match the same entry are mixed by the `priority` of their jobs, which is also the order inside each queue.
+
+New queues are found as soon as they have jobs. Patterns and exclusions look for the names of the queues often, which takes about 0.6 ms with 100 queues. Plain names and `"*"` don't need it.
+
 ### Stopping
 
 `TERM` and `INT` wait for running jobs for 25 s, and then [interrupt](#interrupted-jobs) the ones that haven't ended. Change it with `shutdown_timeout` in `config/queue.yml`, for all the workers or for one of them, or with `--shutdown-timeout`:
@@ -256,10 +271,6 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 ## Ideas
 
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
-- Queue names with wildcards and priorities between queues. Today `queues` takes exact names or `*`, and their order doesn't matter: jobs run by their own `priority`.
-  - Wildcards: `mailers_*`, as in Solid Queue, and maybe exclusions (`-llm`), as in GoodJob.
-  - Priorities: in `[ critical, default, low ]`, run `default` only when `critical` is empty. This can starve the last ones, so weights are an alternative.
-  - Both need care with the query: today each claim is a single scan of a partial index.
 - Ractor workers, once Rails supports running applications in ractors.
 
 ## Upgrading

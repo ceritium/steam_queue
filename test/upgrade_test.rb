@@ -6,14 +6,16 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f" }
+  CURRENT = Functions::VERSION
+  NEXT = CURRENT + 1
 
   # Rolled back at the end, as the DDL of PostgreSQL is transactional
   def upgrading
     sql = Functions::SQL.sub("steam_queue_in_use(k text) RETURNS TABLE(slots boolean, blocked boolean)", "steam_queue_in_use(k text) RETURNS TABLE(slots boolean, blocked boolean, note text)")
       .sub("(blocked_from_priority, blocked_from_id))\n  FROM steam_queue_keys", "(blocked_from_priority, blocked_from_id)), note\n  FROM steam_queue_keys")
     ActiveRecord::Base.transaction do
-      gem_version(2, sql) { yield }
+      gem_version(NEXT, sql) { yield }
       raise ActiveRecord::Rollback
     end
   end
@@ -32,7 +34,7 @@ class UpgradeTest < SteamQueue::TestCase
   def migrate
     ActiveRecord::Base.with_connection do |connection|
       connection.add_column :steam_queue_keys, :note, :text
-      connection.change_table_comment :steam_queue_jobs, "SteamQueue 2"
+      connection.change_table_comment :steam_queue_jobs, "SteamQueue #{NEXT}"
     end
     Functions.install
   end
@@ -47,15 +49,15 @@ class UpgradeTest < SteamQueue::TestCase
   end
 
   test "new databases have the current version" do
-    assert_equal [ Functions::VERSION ] * 2, versions
+    assert_equal [ CURRENT ] * 2, versions
   end
 
   test "workers don't start until the tables are migrated" do
     upgrading do
       error = assert_raises(Functions::Outdated) { SteamQueue::Worker.new.run }
-      assert_match(/at version 1.*needs 2.*steam_queue:update/, error.message)
+      assert_match(/at version #{CURRENT}.*needs #{NEXT}.*steam_queue:update/, error.message)
       migrate
-      assert_equal [ 2, 2 ], versions
+      assert_equal [ NEXT ] * 2, versions
       Functions.ensure!
       LimitedJob.perform_later("a")
       assert_equal 1, Job.admit(10)
@@ -66,48 +68,58 @@ class UpgradeTest < SteamQueue::TestCase
     upgrading do
       Functions.drop
       Functions.install
-      assert_equal [ 1, 0 ], versions
+      assert_equal [ CURRENT, 0 ], versions
     end
   end
 
   test "workers with the previous version of the gem don't bring back its functions" do
     upgrading do
       migrate
-      gem_version(1) do
+      gem_version(CURRENT) do
         Functions.ensure!
         Functions.install
       end
-      assert_equal [ 2, 2 ], versions
+      assert_equal [ NEXT ] * 2, versions
     end
   end
 
   test "workers bring back the functions if the migration was rolled back" do
     upgrading do
       migrate
-      Job.lease_connection.change_table_comment :steam_queue_jobs, "SteamQueue 1"
+      Job.lease_connection.change_table_comment :steam_queue_jobs, "SteamQueue #{CURRENT}"
       original = Functions::SQL.sub(", note text)", ")").sub(", note\n", "\n")
-      gem_version(1, original) { Functions.ensure! }
-      assert_equal [ 1, 1 ], versions
+      gem_version(CURRENT, original) { Functions.ensure! }
+      assert_equal [ CURRENT ] * 2, versions
     end
   end
 
   test "workers install the functions if the database was loaded from schema.rb" do
     ActiveRecord::Base.transaction do
       Functions.drop
-      assert_equal [ 1, 0 ], versions
+      assert_equal [ CURRENT, 0 ], versions
       Functions.ensure!
-      assert_equal [ 1, 1 ], versions
+      assert_equal [ CURRENT ] * 2, versions
       raise ActiveRecord::Rollback
     end
   end
 
+  test "workers with version 1 can claim during a deploy" do
+    [ [ "default", 1 ], [ "low", 0 ], [ "other", 0 ] ].each { |queue, priority| RecordJob.set(queue:, priority:).perform_later("a") }
+    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+    claim = ->(queues) { Job.lease_connection.select_rows("SELECT * FROM steam_queue_claim(#{process_id}, ARRAY[#{queues}]::text[], 5, -2147483648, 0, ARRAY[NULL]::bigint[])") }
+    rows = claim.("'default', 'low'")
+    assert_equal [ 2, 1 ], rows.map(&:first)
+    assert_equal 7, rows.first.size
+    assert_equal [ 3 ], claim.("'*'").map(&:first)
+  end
+
   test "the migration can be rolled back" do
     ActiveRecord::Base.transaction do
-      CreateSteamQueueTables.new.migrate(:down)
+      MIGRATIONS.reverse_each { |migration| migration.new.migrate(:down) }
       assert_equal 0, Functions.call("count(*) FROM pg_proc WHERE starts_with(proname, 'steam_queue')")
       assert_equal [ 0, 0 ], versions
-      CreateSteamQueueTables.new.migrate(:up)
-      assert_equal [ 1, 1 ], versions
+      MIGRATIONS.each { |migration| migration.new.migrate(:up) }
+      assert_equal [ CURRENT ] * 2, versions
       raise ActiveRecord::Rollback
     end
   end
@@ -129,8 +141,12 @@ class GeneratorsTest < Rails::Generators::TestCase
 
   test "updating copies only the migrations that are missing" do
     run_generator
+    files = Dir.children(File.join(destination_root, "db/migrate")).sort
+    assert_equal MIGRATIONS.map(&:name), files.map { |file| file[/\A\d+_(\w+)/, 1].camelize }
+    File.delete File.join(destination_root, "db/migrate", files.last)
     run_generator
-    assert_equal 1, Dir[File.join(destination_root, "db/migrate/*")].size
+    assert_equal files.first, Dir.children(File.join(destination_root, "db/migrate")).min
+    assert_equal files.size, Dir.children(File.join(destination_root, "db/migrate")).size
   end
 
   def silence_stream(&) = capture(:stdout, &)

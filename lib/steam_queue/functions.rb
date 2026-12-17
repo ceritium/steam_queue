@@ -4,7 +4,7 @@ module SteamQueue
   module Functions
     class Outdated < StandardError; end
 
-    VERSION = 1
+    VERSION = 2
     SQL = File.read(File.expand_path("functions.sql", __dir__))
 
     class << self
@@ -38,7 +38,7 @@ module SteamQueue
       # The trigger function has neither, and dropping it would lock the table.
       def drop(except: "steam_queue_reprioritize")
         names = ActiveRecord::Base.with_connection { |c| c.select_values(<<~SQL) }
-          SELECT oid::regprocedure FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%' AND proname <> '#{except}'
+          SELECT oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%' AND proname <> '#{except}'
             AND pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('steam_queue_jobs'))
         SQL
         execute "DROP FUNCTION #{names.join(", ")}" if names.any?

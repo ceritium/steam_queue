@@ -34,15 +34,11 @@ module SteamQueue
         @on_notify.call
 
         loop do
-          notified = connection.raw_connection.wait_for_notify(CHECK_INTERVAL) { |_, _, queue| @on_notify.call if listening_to?(queue) }
+          notified = connection.raw_connection.wait_for_notify(CHECK_INTERVAL) { |_, _, queue| @on_notify.call if @queues.include?(queue) }
           connection.execute("SELECT 1") unless notified
         end
       ensure
         connection&.disconnect!
-      end
-
-      def listening_to?(queue)
-        @queues == [ "*" ] || @queues.include?(queue)
       end
   end
 end
