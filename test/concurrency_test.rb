@@ -94,7 +94,10 @@ class ConcurrencyTest < SteamQueue::TestCase
 
   test "a worker sweeps all the keys in a round" do
     ActiveRecord::Base.with_connection { |c| c.execute("INSERT INTO steam_queue_keys (key, job_limit) SELECT 'idle/' || n, 1 FROM generate_series(1, 3500) n") }
-    with_worker { wait_until { ActiveRecord::Base.with_connection { |c| c.select_value("SELECT count(*) FROM steam_queue_keys") }.zero? } }
+    with_worker do |worker|
+      worker.instance_variable_set(:@next_sweep, 0)
+      wait_until { ActiveRecord::Base.with_connection { |c| c.select_value("SELECT count(*) FROM steam_queue_keys") }.zero? }
+    end
   end
 
   test "a job holding a slot can't be destroyed" do
@@ -169,7 +172,7 @@ class ConcurrencyTest < SteamQueue::TestCase
       Job.lock.find(3)
       assert_equal 0, Thread.new { Job.finish(1, @process_id) }.value
     end
-    Job.sweep_keys
+    SteamQueue::ProcessRecord.reap(60)
     assert_equal %w[ running ready ], states
   end
 

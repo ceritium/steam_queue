@@ -257,13 +257,14 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
   FROM steam_queue_keys WHERE key = k
 $$;
 
--- Releases the jobs of one dead process, as steam_queue_release.
+-- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, fills the keys whose next job didn't
+-- get its slot, because it was being changed. See docs/adr/0001-sweeping-keys.md.
 -- The threshold is for the workers with version 2, which don't say theirs. Their column is read through JSON because it
 -- doesn't exist if the migration is rolled back.
 -- Before PostgreSQL 18, a scan that can't be avoided seems so expensive with enable_seqscan = off that the query is compiled.
 CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql
   SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
-DECLARE p bigint;
+DECLARE p bigint; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
   SELECT id INTO p FROM steam_queue_processes process
@@ -272,12 +273,17 @@ BEGIN
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
   END IF;
-  RETURN CASE WHEN p IS NOT NULL THEN steam_queue_release(p, true, keep) END;
+  IF p IS NOT NULL THEN failed := steam_queue_release(p, true, keep); END IF;
+  IF failed IS NOT NULL THEN RETURN failed; END IF;
+
+  PERFORM steam_queue_fill(key, true) FROM (
+    SELECT key FROM steam_queue_keys k WHERE recount AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked)
+    LIMIT 1000 FOR UPDATE SKIP LOCKED) stuck;
+  RETURN NULL;
 END $$;
 
--- Deletes the idle keys among the next ones, and fills those that were left without their jobs: the ones deleted with SQL
--- don't hand their slot over, and the ones that were being changed didn't get it. Returns the last key it looked at, or NULL
--- if there are no more.
+-- Deletes the idle keys among the next ones, and fills those whose jobs were deleted with SQL, which don't hand their slot
+-- over. Returns the last key it looked at, or NULL if there are no more. See docs/adr/0001-sweeping-keys.md.
 CREATE OR REPLACE FUNCTION steam_queue_sweep_keys(after text, size int) RETURNS text LANGUAGE plpgsql
   SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
 DECLARE ks text[] := ARRAY(SELECT key FROM steam_queue_keys WHERE key > after ORDER BY key LIMIT size); idle text[];

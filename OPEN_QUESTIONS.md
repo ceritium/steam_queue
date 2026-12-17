@@ -27,7 +27,7 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 ## Design
 
-15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or at the next heartbeat if the key was left without any. Is that enough, or should that be forbidden with a trigger?
+15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or in the next [sweep of the keys](docs/adr/0001-sweeping-keys.md) if the key was left without any. Is that enough?
 16. **Upgrades**: each change of the tables or the functions is a migration. Old workers run with the new functions during a deploy, which only works if each change is compatible with the previous version. Nothing checks that yet.
 17. **Executions are kept for a day**, like Solid Queue's finished jobs; GoodJob keeps them for 14. They include the arguments, unless the job has `log_arguments = false` or with `SteamQueue.record_arguments = false`. Should they be left out by default? There's no dashboard.
 18. **The order of the queues is strict**, so the last ones can starve. Sidekiq also has weights, which here would be shuffling the list before each claim. Not needed yet.
@@ -38,4 +38,3 @@ Decisions made without discussing them, and doubts to settle before a first rele
 23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Workers warn about it. Should they refuse to start?
 24. **A host that vanishes** halfway through a transaction that locks a key holds its jobs, though not those of other keys, until PostgreSQL notices: 2 hours by default (`tcp_keepalives_idle`). Workers also wait for the system's timeout if the database's host vanishes. Should the README recommend shorter ones?
 25. **A bug in Rails loses the open transaction** if the connection drops twice in a row while it reconnects: its queries are then committed one by one. `lib/steam_queue/reconnection.rb` fixes it for the whole app. Report it to Rails?
-26. **Each worker goes through all the keys**, 1,000 at a time and for up to a tenth of its time, deleting those that are idle and filling those that were left without their jobs. With a million keys a round takes minutes. Should they share it?

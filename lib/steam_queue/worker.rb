@@ -7,6 +7,7 @@ module SteamQueue
     DEFAULT_THREADS = 5
     RECURRING_INTERVAL = 1
     SETTLE_INTERVAL = 0.1
+    SWEEP_INTERVAL = 600
     # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
     # They wait for this many times what they took the last time, so they never take most of the time.
     BACKOFF = 10
@@ -37,7 +38,9 @@ module SteamQueue
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = @next_settle = @next_admission = @next_full_claim = @next_sweep = 0
+      @next_recurring = @next_settle = @next_admission = @next_full_claim = 0
+      # Not all the workers of a deploy at once
+      @next_sweep = now + rand * SWEEP_INTERVAL
 
       @instance_id = SecureRandom.uuid
       @wake = Thread::Queue.new
@@ -320,10 +323,10 @@ module SteamQueue
         nil while ProcessRecord.reap(@alive_threshold)
       end
 
-      # A few keys each time, however many there are, and the next round after a heartbeat
+      # A few keys each time, so that it doesn't hold up the jobs. See docs/adr/0001-sweeping-keys.md.
       def sweep_keys
         @last_swept = backing_off(->(time) { @next_sweep = time }) { Job.sweep_keys(@last_swept || "") }
-        @next_sweep = now + @heartbeat_interval unless @last_swept
+        @next_sweep = now + SWEEP_INTERVAL unless @last_swept
       end
 
       # In the main loop, so that the jobs that finish at about the same time share one query.
