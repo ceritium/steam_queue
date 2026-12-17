@@ -132,8 +132,7 @@ class InterruptionTest < SteamQueue::TestCase
   def handle_one
     process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
     worker = SteamQueue::Worker.new
-    Job.claim(process_id, [ "*" ], 1).each do |id, payload, batch_id, batch_callback, _, interruption, advanced|
-      worker.send(:perform, id, process_id, payload, batch_id, batch_callback, interruption, advanced)
-    end
+    worker.instance_variable_set(:@process_id, process_id)
+    stub(worker.instance_variable_get(:@pool), :post, ->(&block) { block.call }) { worker.send(:start, Job.claim(process_id, [ "*" ], 1)) }
   end
 end

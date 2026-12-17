@@ -6,7 +6,7 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "1d7b1896b626e163" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 
@@ -133,10 +133,10 @@ class GeneratorsTest < Rails::Generators::TestCase
 
   test "installs the migrations and the configuration" do
     FileUtils.mkdir_p File.join(destination_root, "config/environments")
-    File.write File.join(destination_root, "config/environments/production.rb"), "Rails.application.configure do\nend\n"
+    File.write File.join(destination_root, "config/environments/production.rb"), "Rails.application.configure do\n  config.active_job.queue_adapter = :solid_queue\nend\n"
     silence_stream { SteamQueue::Generators::InstallGenerator.start([], destination_root:) }
     assert_migration "db/migrate/create_steam_queue_tables.rb", /comment: "SteamQueue 1"/
-    assert_file "config/environments/production.rb", /queue_adapter = :steam_queue/
+    assert_file "config/environments/production.rb", /\A((?!solid_queue).)*queue_adapter = :steam_queue((?!solid_queue).)*\z/m
   end
 
   test "updating copies only the migrations that are missing" do

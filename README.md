@@ -27,7 +27,9 @@ bundle exec steam_queue --threads 5
 
 The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)).
 
-Each worker needs `threads + 1` database connections. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
+`config/queue.yml` and `config/recurring.yml` have the same names as Solid Queue's, which new Rails apps come with, but other options. Delete or adapt them.
+
+Each worker needs `threads + 1` database connections, and Rails gives 5 by default: set `max_connections` in `config/database.yml`. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
 
 ### Several workers
 
@@ -92,6 +94,8 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 ## Transactions
 
+The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
+
 With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises.
 
 Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
@@ -114,7 +118,7 @@ SteamQueue.set_limit("SyncJob/42", 0)   # pauses the key
 SteamQueue.set_limit("SyncJob/42", nil) # back to the jobs' limit
 ```
 
-Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs that already have a slot. `set_limit` locks the key until the transaction commits, so call it outside long ones.
+Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs that already have a slot. `set_limit` locks the key until the transaction commits, so call it outside long ones. So does giving more priority to a blocked job.
 
 ## Batches
 
@@ -183,7 +187,7 @@ production:
     schedule: every day at 3am
 ```
 
-Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own.
+Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own. A time that the clock skips when it changes to summer time isn't run that day.
 
 The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back. If workers have different schedules for a task, the last one to start decides.
 

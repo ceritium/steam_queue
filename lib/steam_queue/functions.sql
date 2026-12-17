@@ -14,7 +14,7 @@
 -- each call would read all the finished jobs that can't be vacuumed yet.
 CREATE OR REPLACE FUNCTION steam_queue_fill(k text, counting boolean) RETURNS bigint LANGUAGE plpgsql
   SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
-DECLARE this record; held int; oldest bigint; free int := 1; granted record;
+DECLARE this record; held int; oldest bigint; free int := 1; granted record; first_blocked record;
 BEGIN
   SELECT * INTO this FROM steam_queue_keys WHERE key = k;
   IF counting THEN
@@ -22,24 +22,28 @@ BEGIN
     free := coalesce(this.limit_override, this.job_limit) - held;
   END IF;
 
-  -- FOR UPDATE goes on to the next one if the first is being deleted
+  -- Skips the jobs that the app is changing or deleting: waiting for them would hold the key, and could deadlock
   WITH updated AS (
     UPDATE steam_queue_jobs SET state = 1 WHERE id = ANY(ARRAY(
       SELECT id FROM steam_queue_jobs
       WHERE key = k AND state = 2 AND (priority, id) >= (this.blocked_from_priority, this.blocked_from_id)
-      ORDER BY priority, id LIMIT greatest(free, 0) FOR UPDATE))
-    RETURNING priority, id)
-  SELECT min(id) AS oldest, (array_agg(priority ORDER BY priority DESC, id DESC))[1] AS last_priority,
-    (array_agg(id ORDER BY priority DESC, id DESC))[1] AS last_id INTO granted FROM updated;
+      ORDER BY priority, id LIMIT greatest(free, 0) FOR UPDATE SKIP LOCKED))
+    RETURNING id)
+  SELECT min(id) AS oldest, count(*) AS size INTO granted FROM updated;
 
   IF counting THEN
-    UPDATE steam_queue_keys SET recount = coalesce(free < 0, false),
+    SELECT priority, id INTO first_blocked FROM steam_queue_jobs
+      WHERE key = k AND state = 2 AND (priority, id) >= (this.blocked_from_priority, this.blocked_from_id) ORDER BY priority, id LIMIT 1;
+    UPDATE steam_queue_keys SET recount = coalesce(free < 0 OR (free > granted.size AND first_blocked.id IS NOT NULL), false),
       slots_from = coalesce(least(oldest, granted.oldest), slots_from),
-      blocked_from_priority = coalesce(granted.last_priority, blocked_from_priority),
-      blocked_from_id = coalesce(granted.last_id, blocked_from_id)
+      blocked_from_priority = coalesce(first_blocked.priority, blocked_from_priority),
+      blocked_from_id = coalesce(first_blocked.id, blocked_from_id)
     WHERE key = k;
   ELSIF granted.oldest < this.slots_from THEN
     UPDATE steam_queue_keys SET slots_from = granted.oldest WHERE key = k;
+  ELSIF granted.size = 0 THEN
+    UPDATE steam_queue_keys SET recount = true WHERE key = k AND EXISTS (SELECT FROM steam_queue_jobs
+      WHERE key = k AND state = 2 AND (priority, id) >= (this.blocked_from_priority, this.blocked_from_id));
   END IF;
   RETURN coalesce(granted.oldest, 0);
 END $$;
@@ -55,9 +59,9 @@ BEGIN
 END $$;
 
 -- Moves due scheduled jobs and arriving jobs on, and returns how many.
--- With a timeout, because it runs in the worker's main loop, and someone can hold the lock on a key for long.
-CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
-DECLARE ids bigint[]; ks text[]; due int;
+-- If someone holds the lock on a key for long, its jobs are left for another time.
+CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql SET lock_timeout = '100ms' AS $$
+DECLARE ids bigint[]; ks text[]; due int; locked text[]; busy text[] := '{}';
 BEGIN
   -- With two admitters, SKIP LOCKED can lock a row the other one already moved, and deadlock on the key.
   IF NOT pg_try_advisory_xact_lock(hashtext('steam_queue'), 1) THEN RETURN 0; END IF;
@@ -66,22 +70,32 @@ BEGIN
     SELECT id FROM steam_queue_jobs WHERE state = 5 AND run_at <= now() ORDER BY run_at LIMIT batch_size FOR UPDATE SKIP LOCKED));
   GET DIAGNOSTICS due = ROW_COUNT;
 
-  SELECT array_agg(id), array_agg(DISTINCT key) INTO ids, ks FROM
-    (SELECT id, key FROM steam_queue_jobs WHERE state = 0 ORDER BY id LIMIT batch_size FOR UPDATE SKIP LOCKED) arriving;
-  IF ids IS NULL THEN RETURN due; END IF;
+  LOOP
+    SELECT array_agg(id), array_agg(DISTINCT key) INTO ids, ks FROM
+      (SELECT id, key FROM steam_queue_jobs WHERE state = 0 AND key <> ALL(busy) ORDER BY id LIMIT batch_size FOR UPDATE SKIP LOCKED) arriving;
+    IF ids IS NULL THEN RETURN due; END IF;
 
-  -- Creates and locks the keys in a single ordered pass. The latest job sets the limit.
-  INSERT INTO steam_queue_keys AS k (key, job_limit, limit_job_id, slots_from, blocked_from_priority, blocked_from_id)
-    SELECT key, (array_agg(key_limit ORDER BY id DESC))[1], max(id), min(id),
-      (array_agg(priority ORDER BY priority, id))[1], (array_agg(id ORDER BY priority, id))[1]
-    FROM steam_queue_jobs WHERE id = ANY(ids) GROUP BY key ORDER BY key
-  ON CONFLICT (key) DO UPDATE SET
-    job_limit = CASE WHEN excluded.limit_job_id > k.limit_job_id THEN excluded.job_limit ELSE k.job_limit END,
-    limit_job_id = greatest(k.limit_job_id, excluded.limit_job_id),
-    recount = k.recount OR (excluded.limit_job_id > k.limit_job_id AND excluded.job_limit IS DISTINCT FROM k.job_limit),
-    blocked_from_priority = least(k.blocked_from_priority, excluded.blocked_from_priority),
-    blocked_from_id = CASE WHEN (excluded.blocked_from_priority, excluded.blocked_from_id) < (k.blocked_from_priority, k.blocked_from_id)
-      THEN excluded.blocked_from_id ELSE k.blocked_from_id END;
+    BEGIN
+      -- Creates and locks the keys in a single ordered pass. The latest job sets the limit.
+      INSERT INTO steam_queue_keys AS k (key, job_limit, limit_job_id, slots_from, blocked_from_priority, blocked_from_id)
+        SELECT key, (array_agg(key_limit ORDER BY id DESC))[1], max(id), min(id),
+          (array_agg(priority ORDER BY priority, id))[1], (array_agg(id ORDER BY priority, id))[1]
+        FROM steam_queue_jobs WHERE id = ANY(ids) GROUP BY key ORDER BY key
+      ON CONFLICT (key) DO UPDATE SET
+        job_limit = CASE WHEN excluded.limit_job_id > k.limit_job_id THEN excluded.job_limit ELSE k.job_limit END,
+        limit_job_id = greatest(k.limit_job_id, excluded.limit_job_id),
+        recount = k.recount OR (excluded.limit_job_id > k.limit_job_id AND excluded.job_limit IS DISTINCT FROM k.job_limit),
+        blocked_from_priority = least(k.blocked_from_priority, excluded.blocked_from_priority),
+        blocked_from_id = CASE WHEN (excluded.blocked_from_priority, excluded.blocked_from_id) < (k.blocked_from_priority, k.blocked_from_id)
+          THEN excluded.blocked_from_id ELSE k.blocked_from_id END;
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      locked := ARRAY(SELECT key FROM steam_queue_keys WHERE key = ANY(ks) ORDER BY key FOR UPDATE SKIP LOCKED);
+      ks := ARRAY(SELECT unnest(ks) EXCEPT SELECT unnest(locked));
+      -- Those that don't exist yet are being created by someone, or not, if there are none of the others
+      busy := busy || coalesce((SELECT array_agg(key) FROM steam_queue_keys WHERE key = ANY(ks)), ks);
+    END;
+  END LOOP;
 
   -- If a key already had blocked jobs, it has no free slots
   SELECT array_agg(key) INTO ks FROM steam_queue_keys k WHERE key = ANY(ks) AND (recount OR NOT EXISTS (
@@ -227,12 +241,13 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
 $$;
 
 -- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, deletes idle keys.
-CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+-- The threshold is for the workers with version 2, which don't say theirs.
+CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
 DECLARE p bigint; ks text[]; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
   SELECT id INTO p FROM steam_queue_processes
-    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => alive_threshold)
+    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => coalesce(alive_threshold, default_threshold))
     ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
@@ -246,9 +261,9 @@ BEGIN
     LIMIT 1000 FOR UPDATE SKIP LOCKED) idle;
   DELETE FROM steam_queue_keys k WHERE key = ANY(ks) AND limit_override IS NULL AND NOT EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE slots OR blocked);
 
-  -- Jobs deleted with SQL don't hand their slot over
+  -- Jobs deleted with SQL don't hand their slot over, and the ones that were being changed didn't get it
   PERFORM steam_queue_fill(key, true) FROM (
-    SELECT key FROM steam_queue_keys k WHERE coalesce(limit_override, job_limit) > 0 AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked AND NOT slots)
+    SELECT key FROM steam_queue_keys k WHERE coalesce(limit_override, job_limit) > 0 AND EXISTS (SELECT FROM steam_queue_in_use(k.key) WHERE blocked AND (recount OR NOT slots))
     LIMIT 1000 FOR UPDATE SKIP LOCKED) stuck;
   RETURN NULL;
 END $$;
@@ -263,6 +278,8 @@ END $$;
 -- For jobs whose priority is changed while they're blocked
 CREATE OR REPLACE FUNCTION steam_queue_reprioritize() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  -- Until the commit, as nobody else can see yet that the job has moved
+  PERFORM FROM steam_queue_keys WHERE key = NEW.key FOR UPDATE;
   UPDATE steam_queue_keys SET blocked_from_priority = NEW.priority, blocked_from_id = NEW.id
     WHERE key = NEW.key AND (NEW.priority, NEW.id) < (blocked_from_priority, blocked_from_id);
   RETURN NULL;

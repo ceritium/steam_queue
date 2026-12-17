@@ -37,6 +37,23 @@ class ContinuationTest < SteamQueue::TestCase
     end
   end
 
+  class SameCursorJob < ContinuableJob
+    def perform(items)
+      step(:items, start: [ 0 ]) do |step|
+        cursor = step.cursor
+        while cursor[0] < items
+          Event.transaction do
+            item = cursor[0]
+            Event.create!(name: item.to_s)
+            cursor[0] += 1
+            step.set!(cursor)
+            hook!(item)
+          end
+        end
+      end
+    end
+  end
+
   # The signal takes a moment to arrive
   KILL = ->(_) { ::Process.kill(:KILL, ::Process.pid); sleep }
 
@@ -135,6 +152,17 @@ class ContinuationTest < SteamQueue::TestCase
     TransactionalJob.perform_later(6)
     drain
     assert_equal (0...6).map(&:to_s), Event.names
+  end
+
+  test "the cursor can be changed in place" do
+    failures = [ 2 ]
+    ContinuableJob.hook = ->(item) { raise "boom" if failures.delete(item) }
+    SameCursorJob.perform_later(5)
+    drain
+    # Active Job doesn't see that it advanced, so it doesn't resume it
+    Job.sole.retry!
+    drain
+    assert_equal (0...5).map(&:to_s), Event.names
   end
 
   test "an error that always rolls back the cursor fails the job with its progress" do

@@ -26,7 +26,7 @@ class ListenNotifyTest < SteamQueue::TestCase
 
   def listener_pids
     ActiveRecord::Base.with_connection do |connection|
-      connection.uncached { connection.select_values("SELECT pid FROM pg_stat_activity WHERE query IN ('LISTEN steam_queue', 'SELECT 1')") }
+      connection.uncached { connection.select_values("SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query IN ('LISTEN steam_queue', 'SELECT 1')") }
     end
   end
 

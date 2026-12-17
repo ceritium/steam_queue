@@ -11,6 +11,10 @@ class LostJobsTest < SteamQueue::TestCase
     def message = text == :raise ? raise("no message") : text
   end
 
+  class HookJob < LimitedJob
+    def perform(_) = LimitedJob.hook
+  end
+
   class OddErrorJob < ApplicationJob
     def perform = raise(OddError)
   end
@@ -51,6 +55,11 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = raise("boom")
   end
 
+  class UniqueBlockJob < UniqueJob
+    retry_on(StandardError, attempts: 1) { |job, _| job.retry_job }
+    def perform = raise("boom")
+  end
+
   class UniqueContinuableJob < UniqueJob
     include ActiveJob::Continuable
 
@@ -58,6 +67,27 @@ class LostJobsTest < SteamQueue::TestCase
       step(:one) { }
       step(:two) { raise "boom" }
     end
+  end
+
+  class BinaryJob < ApplicationJob
+    retry_on RuntimeError, wait: 0
+
+    def perform(text)
+      text.force_encoding("BINARY")
+      raise "boom"
+    end
+  end
+
+  class LongQueueJob < ApplicationJob
+    retry_on RuntimeError, wait: 0, queue: "q" * 300
+    def perform = raise("boom")
+  end
+
+  class CutOffJob < ApplicationJob
+    around_perform { |_, block| Timeout.timeout(0.2, &block) }
+    retry_on Timeout::Error, wait: 0, attempts: 2
+
+    def perform = executions == 1 ? Event.where("pg_sleep(2) IS NULL").load : Event.create!(name: "retried")
   end
 
   class SecretJob < ApplicationJob
@@ -152,7 +182,7 @@ class LostJobsTest < SteamQueue::TestCase
     assert_match(/WorkerStopped/, Job.sole.error)
   end
 
-  { UniqueRetryJob => /boom/, UniqueRescueJob => /aborted its retry/, UniqueContinuableJob => /boom/ }.each do |job_class, error|
+  { UniqueRetryJob => /boom/, UniqueRescueJob => /aborted its retry/, UniqueBlockJob => /aborted its retry/, UniqueContinuableJob => /boom/ }.each do |job_class, error|
     test "#{job_class.name.demodulize}, whose callback aborts its retry, fails" do
       job_class.perform_later
       drain
@@ -270,12 +300,51 @@ class LostJobsTest < SteamQueue::TestCase
   end
 
   test "a job whose retry can't be enqueued fails" do
-    id = RecordJob.perform_later("a").provider_job_id
-    process_id = register
-    Job.claim(process_id, [ "*" ], 1)
-    worker = SteamQueue::Worker.new
-    worker.send(:finish, id, process_id, :retried, nil, [ { active_job_id: "x", queue: "q" * 300, state: :ready, payload: {} } ])
-    assert_match(/ValueTooLong/, Job.failed.sole.error)
+    LongQueueJob.perform_later
+    BinaryJob.perform_later("café")
+    drain
+    assert_equal %w[ ActiveRecord::ValueTooLong JSON::GeneratorError ], Job.failed.order(:id).pluck(:error).map { |error| error[/\A[\w:]+(?=: )/] }
+  end
+
+  test "a query that's cut off by a timeout isn't a transaction left open" do
+    Event.create!(name: "a")
+    CutOffJob.perform_later
+    drain
+    assert_equal %w[ a retried ], Event.names
+  end
+
+  test "a job retried while its failure is being reported runs once, and keeps its slot" do
+    attempts = Thread::Queue.new
+    running = Thread::Queue.new
+    stub(LimitedJob, :hook, -> { attempts << true; attempts.size == 1 ? raise("boom") : (running << true; sleep 1) }) do
+      stub(SteamQueue, :failed, ->(id, _) { Job.find(id).retry!; running.pop }) do
+        HookJob.perform_later("a")
+        drain(heartbeat_interval: 0.1)
+      end
+    end
+    assert_equal 2, attempts.size
+  end
+
+  test "a failure whose response was lost doesn't end the next execution of the job" do
+    attempts = Thread::Queue.new
+    finish, lost = Job.method(:finish), false
+    lose = ->(*args, **options) do
+      result = finish.call(*args, **options)
+      next result if lost
+
+      lost = true
+      Job.sole.retry!
+      wait_until { attempts.size == 2 }
+      raise ActiveRecord::ConnectionFailed
+    end
+    stub(LimitedJob, :hook, -> { attempts << true; attempts.size == 1 ? raise("boom") : sleep(0.5) }) do
+      stub(Job, :finish, lose) do
+        HookJob.perform_later("a")
+        drain
+      end
+    end
+    assert_empty Job.all
+    assert_equal 2, attempts.size
   end
 
   test "once it's retried, the worker given up for dead can't finish it" do

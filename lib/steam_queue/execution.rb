@@ -33,6 +33,9 @@ module SteamQueue
 
     # For the errors that Active Job handles, which don't reach the worker
     def handled(outcome, error)
+      # A retry that was aborted
+      return if @outcome == :failed
+
       @outcome, @error = outcome, error
     end
 
@@ -60,14 +63,15 @@ module SteamQueue
     # Saves the progress of a continuable job, so that it isn't lost if the worker dies.
     # Inside a transaction it's always saved, and so committed together with the job's own changes.
     def checkpoint(active_job)
-      progress = active_job.continuation.to_h
+      # The job can change the cursor in place
+      progress = active_job.continuation.to_h.deep_dup
       @rolled_back = false
       return if progress == @written
 
       transaction = Job.current_transaction
       return unless transaction.open? || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
 
-      write(progress, active_job.resumptions)
+      Job.writing { write(progress, active_job.resumptions) }
       @unconfirmed = true
       transaction.after_commit do
         @committed = progress

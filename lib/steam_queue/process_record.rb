@@ -1,11 +1,11 @@
 module SteamQueue
-  class ProcessRecord < ActiveRecord::Base
+  class ProcessRecord < Record
     self.table_name = "steam_queue_processes"
 
     class << self
       # Heartbeats use the database's clock, so hosts with skewed clocks don't prune each other
-      def register(instance_id)
-        create!(instance_id: instance_id, hostname: Socket.gethostname, pid: ::Process.pid).id
+      def register(instance_id, alive_threshold: nil)
+        create!(instance_id: instance_id, alive_threshold: alive_threshold, hostname: Socket.gethostname, pid: ::Process.pid).id
       end
 
       def heartbeat(id)

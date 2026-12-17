@@ -156,6 +156,20 @@ class FiberWorkerTest < SteamQueue::TestCase
 end
 
 class CrashTest < SteamQueue::TestCase
+  test "rejects intervals that aren't numbers" do
+    { polling_interval: nil, shutdown_timeout: "60", heartbeat_interval: -1 }.each do |name, value|
+      assert_raises(ArgumentError, name.to_s) { SteamQueue::Worker.new(name => value) }
+    end
+  end
+
+  test "each worker is given up for dead after its own threshold" do
+    patient, default = [ 300, nil ].map { |alive_threshold| SteamQueue::ProcessRecord.register(SecureRandom.uuid, alive_threshold:) }
+    SteamQueue::ProcessRecord.update_all("last_heartbeat_at = now() - interval '2 minutes'")
+    3.times { SteamQueue::ProcessRecord.reap(60) }
+    assert_equal [ patient ], SteamQueue::ProcessRecord.ids - [ default ]
+    assert_not SteamQueue::ProcessRecord.exists?(default)
+  end
+
   test "a dead worker's jobs go back to ready with their slot" do
     2.times { LimitedJob.perform_later("a") }
     Job.admit(10)

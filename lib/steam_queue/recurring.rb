@@ -9,14 +9,15 @@ module SteamQueue
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
-    class Record < ActiveRecord::Base
+    class Record < SteamQueue::Record
       self.table_name = "steam_queue_recurring"
+      attribute :next_run_at, Timestamp.new
     end
 
     # Either the tasks themselves or the tasks under each environment
     def self.from_file(path, env)
       config = ActiveSupport::ConfigurationFile.parse(path) || {}
-      flat = config.values.all? { |value| value.is_a?(Hash) && value.key?("schedule") }
+      flat = config.values.any? { |value| value.is_a?(Hash) && (value.key?("schedule") || value.key?("class")) }
       new(flat ? config : config[env] || {})
     end
 
@@ -31,14 +32,18 @@ module SteamQueue
       # Removed from the configuration a while ago, not just unknown to this version during a deploy
       Record.where.not(key: @tasks.keys).where("next_run_at < now() - interval '7 days'").delete_all
 
+      # Not the host's clock, as in #schedule
+      now = Functions.call("now()")
       @tasks.each_value do |task|
-        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, Time.current) }
+        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
         next if record.schedule == task.schedule
 
         record.with_lock do
           perform_later(task) if due.exists?(key: task.key)
-          schedule(record, task.schedule, Time.current).save!
+          schedule(record, task.schedule, now).save!
         end
+      rescue => error
+        SteamQueue.report(error)
       end
     end
 
@@ -54,7 +59,7 @@ module SteamQueue
 
     private
       def build(key, options)
-        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless Fugit.parse(options[:schedule].to_s).is_a?(Fugit::Cron)
+        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless valid_schedule?(options[:schedule].to_s)
 
         job_class = options[:class].to_s.safe_constantize
         raise ArgumentError, "Recurring task #{key} needs the class of a job, got #{options[:class].inspect}" unless job_class.respond_to?(:perform_later)
@@ -62,6 +67,15 @@ module SteamQueue
         arguments = Array.wrap(options[:args]).dup
         keywords = arguments.extract_options!.symbolize_keys
         Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s)
+      end
+
+      # Fugit takes only the first time of "every day at 8:15 and 17:30", and "every 90 minutes" as every hour
+      def valid_schedule?(schedule)
+        return false if schedule.match(/\Aevery (\d+) ?(s|m(?!o)|h)/i) { $1.to_i > ($2.downcase == "h" ? 24 : 60) }
+
+        Fugit.parse(schedule, multi: :fail).is_a?(Fugit::Cron)
+      rescue ArgumentError
+        false
       end
 
       def due

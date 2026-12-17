@@ -1,8 +1,11 @@
 module SteamQueue
   # The record of a past execution of a job, kept for SteamQueue.keep_executions_for.
   # A job has several if it was retried, or if its worker died. While it runs, it's only in SteamQueue::Job.
-  class ExecutionRecord < ActiveRecord::Base
+  class ExecutionRecord < Record
     self.table_name = "steam_queue_executions"
+
+    attribute :started_at, Timestamp.new
+    attribute :finished_at, Timestamp.new
 
     BATCH_SIZE = 5000
 

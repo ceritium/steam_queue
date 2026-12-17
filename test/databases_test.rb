@@ -1,0 +1,77 @@
+require "test_helper"
+require "active_job/continuable"
+
+# Apps with replicas, shards or several databases. They're all the same one here, but with other tables in the shard.
+class DatabasesTest < SteamQueue::TestCase
+  class ReadingJob < ApplicationJob
+    include ActiveJob::Continuable
+
+    def perform(connection)
+      ActiveRecord::Base.connected_to(**connection) do
+        step(:one) { }
+        step(:two) { }
+      end
+      Event.create!(name: "done")
+    end
+  end
+
+  class OtherRecord < ActiveRecord::Base
+    self.abstract_class = true
+  end
+
+  class LeakyJob < ApplicationJob
+    def perform = OtherRecord.lease_connection.begin_transaction
+  end
+
+  setup do
+    execute "CREATE SCHEMA shard; CREATE TABLE shard.steam_queue_jobs (LIKE steam_queue_jobs INCLUDING ALL)"
+    config = ActiveRecord::Base.connection_db_config.configuration_hash
+    @pools = [ [ ActiveRecord::Base, :reading, :default, "public" ], [ ActiveRecord::Base, :writing, :two, "shard" ], [ OtherRecord, :writing, :default, "public" ] ]
+    @pools.each do |owner, role, shard, schema|
+      database = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "#{role}_#{shard}", config.merge(schema_search_path: schema))
+      ActiveRecord::Base.connection_handler.establish_connection(database, owner_name: owner, role:, shard:)
+    end
+    OtherRecord.connection_class = true
+  end
+
+  teardown do
+    @pools.each { |owner, role, shard| ActiveRecord::Base.connection_handler.remove_connection_pool(owner.name, role:, shard:) }
+    execute "DROP SCHEMA shard CASCADE"
+  end
+
+  def execute(sql) = ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
+
+  { role: :reading, shard: :two }.each do |name, value|
+    test "jobs are enqueued in the database of the workers from another #{name}" do
+      ActiveRecord::Base.connected_to(name => value) { RecordJob.perform_later("a") }
+      drain
+      assert_equal %w[ a ], Event.names
+    end
+
+    test "a continuation saves its progress from another #{name}" do
+      ReadingJob.perform_later({ name => value })
+      drain
+      assert_equal %w[ done ], Event.names
+      assert_equal %w[ succeeded ], SteamQueue::ExecutionRecord.pluck(:outcome)
+    end
+  end
+
+  test "a job that leaves a transaction open in another database fails" do
+    LeakyJob.perform_later
+    drain
+    assert_match(/LeftOpen/, Job.sole.error)
+  end
+
+  test "times are right whatever the time zone of Active Record" do
+    original = ActiveRecord.default_timezone, ENV["TZ"]
+    ActiveRecord.default_timezone = :local
+    ENV["TZ"] = Time.now.utc_offset.zero? ? "Asia/Tokyo" : "UTC"
+    RecordJob.set(wait: 1.hour).perform_later("a")
+    SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "schedule" => "every minute" }).sync
+    seconds = ->(column, table) { execute("SELECT extract(epoch FROM #{column} - now()) AS s FROM #{table}").getvalue(0, 0).to_f }
+    assert_in_delta 3600, seconds.("run_at", "steam_queue_jobs"), 5
+    assert_in_delta 30, seconds.("next_run_at", "steam_queue_recurring"), 31
+  ensure
+    ActiveRecord.default_timezone, ENV["TZ"] = original
+  end
+end

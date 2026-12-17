@@ -1,5 +1,8 @@
 #!/usr/bin/env ruby
 
+# Or the log of a worker that's killed is lost, if it isn't a terminal
+$stdout.sync = true
+
 require File.expand_path("config/environment", Dir.pwd)
 
 SteamQueue::CLI.start(ARGV)

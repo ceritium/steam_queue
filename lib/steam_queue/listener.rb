@@ -26,7 +26,7 @@ module SteamQueue
 
     private
       def listen
-        pool = ActiveRecord::Base.connection_pool
+        pool = Record.connection_pool
         connection = pool.checkout
         pool.remove(connection)
         connection.execute("LISTEN #{Notifier::CHANNEL}")

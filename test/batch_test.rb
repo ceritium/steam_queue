@@ -37,7 +37,18 @@ class BatchTest < SteamQueue::TestCase
     def perform = nil
   end
 
+  class ConditionalJob < ApplicationJob
+    before_enqueue { |job| throw :abort if job.arguments.first.fetch(:skip) }
+    def perform(_) = Event.create!(name: "callback")
+  end
+
   setup { FailingJob.broken = true }
+
+  test "the callbacks of a callback job have its arguments" do
+    Batch.enqueue(on_success: ConditionalJob.new({ skip: false }), on_finish: ConditionalJob.new({ skip: true })) { RecordJob.perform_later("a") }
+    drain
+    assert_equal %w[ a callback ], Event.names
+  end
 
   def callbacks = { on_success: CallbackJob.new("success"), on_failure: CallbackJob.new("failure"), on_finish: CallbackJob.new("finish") }
 

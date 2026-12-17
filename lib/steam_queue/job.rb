@@ -1,6 +1,8 @@
 module SteamQueue
-  class Job < ActiveRecord::Base
+  class Job < Record
     self.table_name = "steam_queue_jobs"
+
+    attribute :run_at, Timestamp.new
 
     # Also hardcoded in functions.sql
     enum :state, { arriving: 0, ready: 1, blocked: 2, running: 3, failed: 4, scheduled: 5 }
@@ -17,21 +19,7 @@ module SteamQueue
       def enqueue_all(active_jobs, **attributes)
         return 0 if active_jobs.empty?
 
-        rows = active_jobs.map { |job| attributes_for(job, **attributes) }
-        # Inside a transaction of the job, that one decides
-        if active_jobs.one? && (execution = Execution.current)&.of?(active_jobs.first) && !current_transaction.open?
-          execution.retries.concat(rows)
-          active_jobs.first.successfully_enqueued = true
-          return 1
-        end
-
-        ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
-        active_jobs.each do |job|
-          job.provider_job_id = ids.fetch(job.job_id)
-          job.successfully_enqueued = true
-        end
-        notify(rows) if SteamQueue.listen_notify
-        active_jobs.size
+        writing { insert(active_jobs, **attributes) }
       end
 
       # For the jobs that must be committed with the current transaction. #enqueue could defer them until after the commit,
@@ -76,6 +64,26 @@ module SteamQueue
       end
 
       private
+        def insert(active_jobs, **attributes)
+          rows = active_jobs.map { |job| attributes_for(job, **attributes) }
+          # Inside a transaction of the job, that one decides
+          if active_jobs.one? && (execution = Execution.current)&.of?(active_jobs.first) && !current_transaction.open?
+            # They're inserted later, when the job can't rescue an error anymore
+            ActiveSupport::JSON.encode(rows)
+            execution.retries.concat(rows)
+            active_jobs.first.successfully_enqueued = true
+            return 1
+          end
+
+          ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
+          active_jobs.each do |job|
+            job.provider_job_id = ids.fetch(job.job_id)
+            job.successfully_enqueued = true
+          end
+          notify(rows) if SteamQueue.listen_notify
+          active_jobs.size
+        end
+
         def attributes_for(active_job, batch_id: nil, batch_callback: false)
           retried = Execution.current
           retried = nil unless retried&.of?(active_job)

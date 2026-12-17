@@ -1,0 +1,7 @@
+class UpgradeSteamQueueTo3 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    add_column :steam_queue_processes, :alive_threshold, :float
+    change_table_comment :steam_queue_jobs, from: "SteamQueue 2", to: "SteamQueue 3"
+    reversible { |direction| direction.up { SteamQueue::Functions.install } }
+  end
+end

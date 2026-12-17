@@ -123,6 +123,52 @@ class ConcurrencyTest < SteamQueue::TestCase
     assert_equal %w[ ready ], states
   end
 
+  # Finishes the running job, counting the slots, while the block changes another in a transaction
+  def finish_during
+    ActiveRecord::Base.with_connection { |c| c.execute("UPDATE steam_queue_keys SET recount = true") }
+    running = claim.sole
+    Job.transaction do
+      yield
+      Thread.new { Job.finish(running, @process_id) }.tap { |thread| thread.join(0.2) }
+    end.join
+  end
+
+  test "no blocked job is left behind if a priority changes while a slot is handed over" do
+    enqueue 1, 1, 1, 1
+    finish_during { Job.find(2).update!(priority: 10) }
+    assert_equal [ 3, 4, 2 ], Array.new(3) { claim.sole.tap { |id| Job.finish(id, @process_id) } }
+
+    LimitedJob.set(priority: -50).perform_later("a")
+    enqueue 1, 1, 1
+    finish_during { Job.find(8).update!(priority: -10) }
+    assert_equal 3, Array.new(3) { claim.sole.tap { |id| Job.finish(id, @process_id) } }.uniq.size
+    assert_empty Job.all
+  end
+
+  test "finishing a job doesn't wait for the next one, and its slot isn't lost" do
+    enqueue 2, 2, 2
+    claim
+    Job.transaction do
+      Job.lock.find(3)
+      assert_equal 0, Thread.new { Job.finish(1, @process_id) }.value
+    end
+    SteamQueue::ProcessRecord.reap(60)
+    assert_equal %w[ running ready ], states
+  end
+
+  test "a key locked for long doesn't stop the jobs of the others, nor the scheduled ones" do
+    SteamQueue.set_limit(KEY, 1)
+    RecordJob.set(wait: 0.01).perform_later("scheduled")
+    %w[ a a b ].each { |key| LimitedJob.perform_later(key) }
+    Job.transaction do
+      SteamQueue.set_limit(KEY, 2)
+      Thread.new { Job.admit(2) while Job.uncached { Job.where(state: %w[ scheduled arriving ]).count } > 2 }.join(5)
+      assert_equal %w[ ready arriving arriving ready ], Job.uncached { states }
+    end
+    Job.admit(10)
+    assert_equal %w[ ready ] * 4, states
+  end
+
   test "claims a job that got a slot even if it's before the last one claimed" do
     enqueue 1, 1
     Job.finish(claim.first, @process_id)

@@ -6,7 +6,7 @@ module SteamQueue
       config = config[env] || {} unless config.key?("workers")
 
       workers = Array(config["workers"]).flat_map do |worker|
-        options = config.except("workers").merge(worker).symbolize_keys
+        options = config.except("workers").compact.merge(worker.compact).symbolize_keys
         [ options.except(:processes) ] * Integer(options.fetch(:processes, 1))
       end
       workers.presence or raise ArgumentError, "#{path} doesn't have any workers for #{env}"

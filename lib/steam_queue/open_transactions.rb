@@ -17,18 +17,22 @@ module SteamQueue
         raw = connection.instance_variable_get(:@raw_connection)
         return if raw.nil? || raw.finished? || raw.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
 
+        # A query that a Timeout cut off isn't a transaction
+        cut_off = raw.transaction_status == PG::PQTRANS_ACTIVE && !connection.transaction_open?
         connection.disconnect!
+        return if cut_off
+
         Execution.current ? Execution.current.left_open = true : SteamQueue.report(LeftOpen.new("A connection was returned with an open transaction"))
       end
 
-      # For those opened with Active Record, whose connection isn't given back. Returns whether there was one.
+      # For those opened with Active Record, in any database, whose connection isn't given back. Returns whether there was one.
       def discard
-        pool = ActiveRecord::Base.connection_pool
-        return false unless (connection = pool.active_connection?)&.transaction_open?
-
-        connection.disconnect!
-        pool.release_connection
-        true
+        pools = ActiveRecord::Base.connection_handler.each_connection_pool.select { |pool| pool.active_connection?&.transaction_open? }
+        pools.each do |pool|
+          pool.active_connection?.disconnect!
+          pool.release_connection
+        end
+        pools.any?
       end
     end
   end

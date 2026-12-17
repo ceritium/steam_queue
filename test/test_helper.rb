@@ -63,7 +63,7 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
 
   def stub(object, name, replacement)
     original = object.method(name) if object.singleton_methods(false).include?(name)
-    object.singleton_class.silence_redefinition_of_method(name)
+    object.singleton_class.silence_redefinition_of_method(name) if object.respond_to?(name)
     object.define_singleton_method(name, &replacement)
     yield
   ensure

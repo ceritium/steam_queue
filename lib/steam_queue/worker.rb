@@ -23,6 +23,9 @@ module SteamQueue
     def initialize(queues: "*", threads: nil, fibers: nil, polling_interval: 0.1, shutdown_timeout: 25,
                    heartbeat_interval: 10, alive_threshold: 60, recurring: {})
       raise ArgumentError, "Choose either threads or fibers" if threads && fibers
+      { polling_interval:, shutdown_timeout:, heartbeat_interval:, alive_threshold: }.each do |name, value|
+        raise ArgumentError, "#{name} must be a number of seconds, got #{value.inspect}" unless value.is_a?(Numeric) && !value.negative?
+      end
       raise ArgumentError, "alive_threshold must be greater than heartbeat_interval" unless alive_threshold > heartbeat_interval
 
       @queues = Queues.new(queues)
@@ -73,6 +76,16 @@ module SteamQueue
 
     private
       def warn_about_settings
+        unless ActiveJob::Base.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
+          SteamQueue.warn "Active Job is enqueueing in #{ActiveJob::Base.queue_adapter_name}. Set config.active_job.queue_adapter = :steam_queue"
+        end
+
+        connections = ActiveRecord::Base.connection_pool.max_connections
+        if @pool.is_a?(ThreadPool) && connections && connections <= @pool.size
+          SteamQueue.warn "#{@pool.size} threads need #{@pool.size + 1} database connections, and the pool has #{connections}. " \
+            "Jobs can fail waiting for one. Increase max_connections in config/database.yml"
+        end
+
         if ActiveJob::Base.try(:enqueue_after_transaction_commit)
           SteamQueue.warn "Jobs aren't committed with the transaction that enqueues them, and are lost if the process dies in " \
             "between. Set config.active_job.enqueue_after_transaction_commit = false"
@@ -109,7 +122,7 @@ module SteamQueue
 
       # Whether it would always fail, e.g. because the key of the retry is too long
       def invalid?(failure)
-        failure.is_a?(::RangeError) || failure.cause.is_a?(PG::DataException)
+        !failure.is_a?(ActiveRecord::ActiveRecordError) || failure.cause.is_a?(PG::DataException)
       end
 
       # If something fails the rest goes on: what can't be admitted must not stop what can be claimed
@@ -179,19 +192,20 @@ module SteamQueue
       def start(jobs)
         process_id = @process_id
         jobs.each do |id, payload, batch_id, batch_callback, _priority, interruption, advanced|
-          @running[[ process_id, id ]] = true
-          @pool.post { perform(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
+          # The same process can run it again if it fails and is retried
+          token = @running[[ process_id, id ]] = Object.new
+          @pool.post { perform(token, id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
         end
       end
 
-      def perform(id, process_id, payload, batch_id, batch_callback, interruption, advanced)
+      def perform(token, id, process_id, payload, batch_id, batch_callback, interruption, advanced)
         outcome, error = :failed, ThreadKilled.new("The job killed the thread that ran it")
         outcome, error, retries = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
       ensure
-        finish(id, process_id, outcome, error, retries || [])
+        finish(token, id, process_id, outcome, error, retries || [])
         @unsettled_batches[batch_id] = true if batch_id && !batch_callback
         # Not if it couldn't finish, or it would be taken for a lost claim and run again
-        @running.delete([ process_id, id ])
+        @running.delete_pair([ process_id, id ], token)
       end
 
       def execute
@@ -220,10 +234,10 @@ module SteamQueue
       end
 
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
-      def finish(id, process_id, outcome, error, retries)
+      def finish(token, id, process_id, outcome, error, retries)
         delay = 0.1
         begin
-          return if @abandoned
+          return if @abandoned || !@running[[ process_id, id ]].equal?(token)
 
           granted = Job.finish(id, process_id, outcome, error && describe(error), retries:)
           @granted << granted if granted&.positive?
@@ -291,7 +305,7 @@ module SteamQueue
       end
 
       def register
-        @process_id = ProcessRecord.register(@instance_id)
+        @process_id = ProcessRecord.register(@instance_id, alive_threshold: @alive_threshold)
         schedule_heartbeat
       end
 

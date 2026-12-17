@@ -8,6 +8,7 @@ require "active_job/queue_adapters/steam_queue_adapter"
 
 module SteamQueue
   # Autoloaded so that requiring the gem doesn't load Active Record before the app configures it
+  autoload :Record, "steam_queue/record"
   autoload :Functions, "steam_queue/functions"
   autoload :Job, "steam_queue/job"
   autoload :Batch, "steam_queue/batch"

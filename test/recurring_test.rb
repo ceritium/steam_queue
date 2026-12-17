@@ -84,6 +84,30 @@ class RecurringTest < SteamQueue::TestCase
   test "rejects invalid tasks" do
     assert_raises(ArgumentError) { recurring(schedule: "whenever") }
     assert_raises(ArgumentError) { recurring(class: "Missing") }
+    # Fugit would run these at other times
+    [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours" ].each do |schedule|
+      assert_raises(ArgumentError, schedule) { recurring(schedule:) }
+    end
+    [ "every day at 9am and 5pm", "every 30 minutes", "every 5 months", "*/10 * * * *" ].each { |schedule| recurring(schedule:) }
+  end
+
+  test "a task that can't be enqueued doesn't keep the worker from starting" do
+    tasks = ->(schedule) do
+      SteamQueue::Recurring.new(bad: { class: "LimitedJob", args: [ "a", -1 ], schedule: }, good: { class: "RecordJob", args: "a", schedule: })
+    end
+    tasks.("every hour").sync
+    miss_runs
+    tasks.("every day").sync
+    assert_equal 1, Job.count
+    assert_equal "every day", Record.find("good").schedule
+  end
+
+  test "a file without environments fails if a task has no schedule" do
+    Tempfile.create([ "recurring", ".yml" ]) do |file|
+      file.write({ "a" => { "class" => "RecordJob", "schedule" => "every hour" }, "b" => { "class" => "RecordJob", "cron" => "0 0 * * *" } }.to_yaml)
+      file.flush
+      assert_raises(ArgumentError) { SteamQueue::Recurring.from_file(file.path, "production") }
+    end
   end
 
   test "reads tasks for the environment" do

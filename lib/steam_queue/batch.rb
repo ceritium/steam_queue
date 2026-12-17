@@ -1,7 +1,10 @@
 module SteamQueue
   # A set of jobs that enqueues other jobs when they finish. What's pending is read from the jobs themselves.
-  class Batch < ActiveRecord::Base
+  class Batch < Record
     self.table_name = "steam_queue_batches"
+
+    attribute :finished_at, Timestamp.new
+    attribute :failed_at, Timestamp.new
 
     class AlreadyFinished < StandardError; end
 
@@ -159,6 +162,12 @@ module SteamQueue
         return unless data
 
         job = ActiveJob::Base.deserialize(data)
+        begin
+          # For its callbacks
+          job.send(:deserialize_arguments_if_needed)
+        rescue ActiveJob::DeserializationError
+          # It's the job who handles it
+        end
         job.job_id = SecureRandom.uuid
         Job.enqueue_now(job, batch_id: id, batch_callback: true)
       end

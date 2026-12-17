@@ -9,7 +9,7 @@ module SteamQueue
       # Notifies once the transaction is committed, and once per queue. Within it, NOTIFY would hold
       # a lock shared by the whole server while the commit is flushed to disk.
       def notify(queues)
-        transaction = ActiveRecord::Base.current_transaction
+        transaction = Record.current_transaction
         return deliver(queues) unless transaction.open?
         return @pending[transaction].merge(queues) if @pending.key?(transaction)
 

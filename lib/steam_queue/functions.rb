@@ -4,7 +4,7 @@ module SteamQueue
   module Functions
     class Outdated < StandardError; end
 
-    VERSION = 2
+    VERSION = 3
     SQL = File.read(File.expand_path("functions.sql", __dir__))
 
     class << self
@@ -22,7 +22,7 @@ module SteamQueue
 
       # The first migrations of a new database run before the tables have all that the functions need. The last one installs them.
       def install(replace: true)
-        ActiveRecord::Base.transaction do
+        Record.transaction do
           # Concurrent changes of one function fail
           execute "SELECT pg_advisory_xact_lock(hashtext('steam_queue'), 0)"
           tables, functions = versions
@@ -37,7 +37,7 @@ module SteamQueue
       # CREATE OR REPLACE can't change what a function returns, and leaves the old one if its arguments change.
       # The trigger function has neither, and dropping it would lock the table.
       def drop(except: "steam_queue_reprioritize")
-        names = ActiveRecord::Base.with_connection { |c| c.select_values(<<~SQL) }
+        names = Record.with_connection { |c| c.select_values(<<~SQL) }
           SELECT oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%' AND proname <> '#{except}'
             AND pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('steam_queue_jobs'))
         SQL
@@ -45,8 +45,8 @@ module SteamQueue
       end
 
       def call(function, *binds)
-        sql = ActiveRecord::Base.sanitize_sql([ "SELECT #{function}", *binds ])
-        ActiveRecord::Base.with_connection { |connection| connection.uncached { connection.select_value(sql, "SteamQueue") } }
+        sql = Record.sanitize_sql([ "SELECT #{function}", *binds ])
+        Record.with_connection { |connection| connection.uncached { connection.select_value(sql, "SteamQueue") } }
       end
 
       private
@@ -57,7 +57,7 @@ module SteamQueue
 
         # Of the tables and of the functions, 0 if they don't exist
         def versions
-          comments = ActiveRecord::Base.with_connection { |c| c.uncached { c.select_rows(<<~SQL).first } }
+          comments = Record.with_connection { |c| c.uncached { c.select_rows(<<~SQL).first } }
             SELECT obj_description(to_regclass('steam_queue_jobs'), 'pg_class'),
               CASE WHEN EXISTS (SELECT FROM pg_trigger WHERE tgname = 'steam_queue_reprioritize' AND tgrelid = to_regclass('steam_queue_jobs'))
                 THEN obj_description(to_regproc('steam_queue_admit'), 'pg_proc') END
@@ -66,7 +66,7 @@ module SteamQueue
         end
 
         def execute(sql)
-          ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
+          Record.with_connection { |connection| connection.execute(sql) }
         end
     end
   end
