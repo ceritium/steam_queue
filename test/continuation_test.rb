@@ -217,6 +217,36 @@ class ContinuationTest < SteamQueue::TestCase
     OtherDatabase.remove_connection
   end
 
+  class FailedCheckpointJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+
+    def perform
+      step(:items, start: 1) do |step|
+        (step.cursor..5).each do |item|
+          ActiveRecord::Base.transaction do |transaction|
+            Event.create!(name: "item #{item}")
+            ContinuableJob.hook.call(item)
+            step.advance!
+          end
+        end
+      end
+    end
+  end
+
+  test "an item isn't skipped if saving the cursor is what fails" do
+    failed = false
+    ContinuableJob.hook = ->(item) do
+      next if item != 3 || failed
+
+      failed = true
+      Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") rescue nil }
+    end
+    FailedCheckpointJob.perform_later
+    drain
+    assert_equal (1..5).map { |item| "item #{item}" }, Event.order(:id).pluck(:name)
+  end
+
   class CursorJob < ApplicationJob
     include ActiveJob::Continuable
     self.resume_options = { wait: 0 }

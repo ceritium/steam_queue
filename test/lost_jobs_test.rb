@@ -398,6 +398,61 @@ class LostJobsTest < SteamQueue::TestCase
     assert SteamQueue::Batch.exists?(batch.id)
   end
 
+  test "a worker doesn't judge the others when the database's clock changes" do
+    other = register
+    worker = SteamQueue::Worker.new(heartbeat_interval: 0.5, alive_threshold: 2, polling_interval: 0.02)
+    thread = Thread.new { worker.run }
+    wait_until { ProcessRecord.count == 2 }
+    ProcessRecord.update_all("last_heartbeat_at = last_heartbeat_at - interval '1 hour'")
+    wait_until { ProcessRecord.where.not(id: other).where("last_heartbeat_at > now() - interval '1 minute'").any? }
+    sleep 0.2
+    assert ProcessRecord.exists?(other)
+    # The other one sends none
+    wait_until { !ProcessRecord.exists?(other) }
+  ensure
+    worker.stop
+    thread.join
+  end
+
+  test "idle workers look after the others whatever their polling interval" do
+    process_id = register
+    die(process_id)
+    worker = SteamQueue::Worker.new(heartbeat_interval: 0.3, alive_threshold: 1, polling_interval: 60)
+    thread = Thread.new { worker.run }
+    wait_until(5) { !ProcessRecord.exists?(process_id) }
+  ensure
+    worker.stop
+    thread.join
+  end
+
+  test "a job whose end was lost isn't run again" do
+    RecordJob.perform_later("a")
+    row = Job.sole.attributes
+    with_worker(heartbeat_interval: 0.3, alive_threshold: 2) do |worker|
+      wait_until { Event.any? && Job.none? }
+      Job.insert!(row.merge("state" => "running", "process_id" => worker.process_id, "started_at" => Time.current))
+      wait_until(5) { Job.failed.any? }
+    end
+    assert_equal 1, Event.count
+    assert_match(/WorkerDied/, Job.sole.error)
+  end
+
+  class ReadingJob < ApplicationJob
+    retry_on(RuntimeError, wait: 0) { }
+
+    def perform
+      ActiveRecord::Base.connecting_to(role: ActiveRecord.reading_role, prevent_writes: true)
+      raise "boom"
+    end
+  end
+
+  test "a job can't leave its thread in another role" do
+    ReadingJob.perform_later
+    RecordJob.perform_later("a")
+    with_worker(threads: 1) { wait_until { Job.none? } }
+    assert_equal 1, Event.count
+  end
+
   test "a worker that missed its own heartbeats doesn't judge the others" do
     RecordJob.perform_later("a")
     other = register
@@ -538,7 +593,7 @@ class LostJobsTest < SteamQueue::TestCase
   end
 
   test "a transaction whose connection was lost isn't taken for committed" do
-    assert_raises(ActiveRecord::ConnectionFailed) do
+    assert_raises(ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionNotEstablished) do
       Event.transaction do
         RecordJob.perform_later("a")
         Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") } rescue nil

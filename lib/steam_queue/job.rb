@@ -28,6 +28,7 @@ module SteamQueue
         active_job.run_callbacks(:enqueue) { enqueue_all([ active_job ], **attributes) }
       end
 
+      # Nil if another worker was doing it, which may not see the last jobs
       def admit(batch_size)
         Functions.call("steam_queue_admit(?)", batch_size)
       end
@@ -60,7 +61,7 @@ module SteamQueue
       # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0
       def finish(id, process_id, outcome = :succeeded, error = nil, retries: [])
         if retries.any?
-          granted = transaction { finish(id, process_id, outcome, error).tap { |finished| insert_all!(retries) if finished } }
+          granted = transaction { finish(id, process_id, outcome, error).tap { |finished| writing { insert_all!(retries) } if finished } }
           notify(retries) if granted && SteamQueue.listen_notify
           return granted
         end

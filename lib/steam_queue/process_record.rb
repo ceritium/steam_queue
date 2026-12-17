@@ -8,8 +8,14 @@ module SteamQueue
         create!(instance_id: instance_id, alive_threshold: alive_threshold, hostname: Socket.gethostname, pid: ::Process.pid).id
       end
 
+      # Returns the seconds since the previous one, or nil if the process was given up for dead
       def heartbeat(id)
-        where(id: id).where("last_heartbeat_at > '-infinity'").update_all("last_heartbeat_at = clock_timestamp()").positive?
+        sql = sanitize_sql([ <<~SQL, id ])
+          UPDATE steam_queue_processes p SET last_heartbeat_at = clock_timestamp()
+            FROM (SELECT id, last_heartbeat_at FROM steam_queue_processes WHERE id = ? AND last_heartbeat_at > '-infinity' FOR UPDATE) previous
+            WHERE p.id = previous.id RETURNING extract(epoch FROM p.last_heartbeat_at - previous.last_heartbeat_at)::float8
+        SQL
+        with_connection { |connection| connection.uncached { connection.select_value(sql, "SteamQueue Heartbeat") } }
       end
 
       # Without waiting for a connection of the pool, whose jobs may be using them all

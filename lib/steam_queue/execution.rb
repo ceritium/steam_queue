@@ -88,13 +88,14 @@ module SteamQueue
       # The first time too, as a job that is cut off is only resumed if it's known to have advanced
       return unless transaction.open? || @written.equal?(@initial) || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
 
+      # Before the query, which can be what fails
+      transaction.after_rollback { roll_back(@committed) }
       Job.writing { write(progress, active_job.resumptions) }
       @unconfirmed = true
       transaction.after_commit do
         @committed = progress
         @unconfirmed = false
       end
-      transaction.after_rollback { roll_back(@committed) }
     end
 
     # What the job has in memory, unless it was rolled back

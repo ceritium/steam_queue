@@ -7,6 +7,7 @@ module SteamQueue
     DEFAULT_THREADS = 5
     RECURRING_INTERVAL = 1
     SETTLE_INTERVAL = 0.1
+    ADMISSION_RETRY_INTERVAL = 0.05
     SWEEP_INTERVAL = 600
     # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
     # They wait for this many times what they took the last time, so they never take most of the time.
@@ -46,6 +47,9 @@ module SteamQueue
       @wake = Thread::Queue.new
       @granted = Thread::Queue.new
       @granted_ids = []
+      # The ids of the jobs that ended since the last heartbeat, and since the one before
+      @finished = []
+      @finished_before = []
       @running = Concurrent::Map.new
       @unsettled_batches = Concurrent::Map.new
       @pool = (fibers ? FiberPool : ThreadPool).new(fibers || threads || DEFAULT_THREADS) { @wake << true }
@@ -190,6 +194,8 @@ module SteamQueue
         times << SETTLE_INTERVAL unless @unsettled_batches.empty?
         times << (@next_admission - now).clamp(0, nil) unless admitted
         times << (@next_sweep - now).clamp(0, nil)
+        times << (@next_heartbeat - now).clamp(0, nil)
+        times << (@next_recurring - now).clamp(0, nil) if @recurring.any?
         times << (@next_full_claim - now).clamp(0, nil) if @partial_claim
         times.min
       end
@@ -198,7 +204,9 @@ module SteamQueue
       def admit
         return if now < @next_admission
 
-        backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
+        admitted = backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
+        @next_admission = [ @next_admission, now + ADMISSION_RETRY_INTERVAL ].max unless admitted
+        admitted
       end
 
       # Continues after the last job it claimed from each queue, and starts over from time to time in case there are new ones before it.
@@ -243,6 +251,7 @@ module SteamQueue
       ensure
         finish(token, id, process_id, outcome, error, retries || [])
         @unsettled_batches[batch_id] = true if batch_id && !batch_callback
+        @finished << id
         # Not if it couldn't finish, or it would be taken for a lost claim and run again
         @running.delete_pair([ process_id, id ], token)
       end
@@ -261,6 +270,7 @@ module SteamQueue
         ::Process.exit!(error.is_a?(SystemExit) ? error.status : error.nil?) if ::Process.pid != pid
 
         left_open = OpenTransactions.discard || execution&.left_open
+        OpenTransactions.reset_roles
         outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
         # A job that fails is kept, so it must not be retried too
         [ outcome, error, outcome == :failed ? [] : execution.retries ]
@@ -289,15 +299,17 @@ module SteamQueue
       end
 
       def maintain
-        # If it was late, e.g. because the database was down, the others may be too. They're given until the next one.
-        late = now - @last_heartbeat > (@heartbeat_interval + @alive_threshold) / 2.0
+        # If it was late, e.g. because the database was down or its clock changed, the others may be too. They're given until
+        # the next one.
+        in_time = 0..(@heartbeat_interval + @alive_threshold) / 2.0
+        late = !in_time.cover?(now - @last_heartbeat)
         @next_heartbeat = now + [ @heartbeat_interval, 1 ].min
-        alive = ProcessRecord.heartbeat(@process_id)
+        elapsed = ProcessRecord.heartbeat(@process_id)
         schedule_heartbeat
 
         # If not, it was pruned while alive, and its running jobs aren't its own anymore
-        alive ? attempt { release_lost_claims } : register
-        attempt { reap } unless late
+        elapsed ? attempt { release_lost_claims } : register
+        attempt { reap } unless late || !in_time.cover?(elapsed)
         SteamQueue.silence do
           attempt { Batch.sweep }
           attempt { ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) if SteamQueue.keep_executions_for }
@@ -336,9 +348,17 @@ module SteamQueue
       def release_lost_claims
         heartbeat = ProcessRecord.where(id: @process_id).pick(Arel.sql("last_heartbeat_at::text"))
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
-        lost = Job.running.where(process_id: @process_id).where.not(id: running_ids)
-          .where("started_at < ?::timestamptz", heartbeat).lock("FOR UPDATE SKIP LOCKED")
-        Job.where(id: lost.select(:id)).update_all(state: :ready, process_id: nil)
+        lost = Job.running.where(process_id: @process_id).where.not(id: running_ids).where("started_at < ?::timestamptz", heartbeat)
+        Job.transaction do
+          ids = lost.lock("FOR UPDATE SKIP LOCKED").ids
+          next if ids.empty?
+
+          # These did run, but their end was lost, e.g. in a failover to a replica that didn't have it
+          ran = ids & (@finished + @finished_before)
+          Job.where(id: ids - ran).update_all(state: :ready, process_id: nil)
+          Job.where(id: ran).update_all(state: :ready, process_id: nil, interrupted_by: @process_id, interruption: ExecutionRecord.outcomes[:crashed])
+        end
+        @finished_before, @finished = @finished, []
       end
 
       def enqueue_recurring
@@ -355,7 +375,11 @@ module SteamQueue
         SteamQueue.stopping = true
         @listener&.stop
         @pool.close
-        return if drained? && release(crashed:)
+        if drained?
+          # What's left never started
+          attempt { release_lost_claims if ProcessRecord.heartbeat(@process_id) }
+          return release(crashed:)
+        end
 
         # Jobs must be dead before they're released, or they'd run twice at the same time
         @abandoned = true

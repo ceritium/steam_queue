@@ -35,6 +35,11 @@ module SteamQueue
         pools.any?
       end
 
+      # A job can change the role or the shard of its thread with connecting_to, which has no block
+      def reset_roles
+        ActiveRecord::Base.connected_to_stack.clear
+      end
+
       private
         def inside_transaction?(raw)
           raw.cancel

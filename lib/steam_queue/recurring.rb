@@ -27,6 +27,8 @@ module SteamQueue
       new(!nested && config.values.any? { |value| task?(value) } ? config : {})
     end
 
+    def any? = @tasks.any?
+
     def self.task?(value) = value.is_a?(Hash) && (value.key?("schedule") || value.key?("class"))
     private_class_method :task?
 
@@ -98,12 +100,20 @@ module SteamQueue
 
       def sync_task(task, now)
         record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
-        return if record.schedule == task.schedule
+        return if placed?(record, task, now)
 
         record.with_lock do
+          next if placed?(record, task, now)
+
           perform_later(task) if due.exists?(key: task.key)
           schedule(record, task.schedule, now).save!
         end
+      end
+
+      # If the database's clock was ahead, the next run can be too far away. Not if it's the second one from now, as the first
+      # one may have just run.
+      def placed?(record, task, now)
+        record.schedule == task.schedule && record.next_run_at <= next_time(task.schedule, next_time(task.schedule, now))
       end
 
       def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)

@@ -59,14 +59,14 @@ BEGIN
   RETURN steam_queue_fill(k, counting);
 END $$;
 
--- Moves due scheduled jobs and arriving jobs on, and returns how many.
+-- Moves due scheduled jobs and arriving jobs on, and returns how many, or NULL if someone else is doing it.
 -- If someone holds the lock on a key for long, its jobs are left for another time.
 CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql
   SET lock_timeout = '100ms' SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE ids bigint[]; ks text[]; due int; locked text[]; busy text[] := '{}'; waits int := 0; new_key text;
 BEGIN
   -- With two admitters, SKIP LOCKED can lock a row the other one already moved, and deadlock on the key.
-  IF NOT pg_try_advisory_xact_lock(hashtext('steam_queue'), 1) THEN RETURN 0; END IF;
+  IF NOT pg_try_advisory_xact_lock(hashtext('steam_queue'), 1) THEN RETURN NULL; END IF;
 
   UPDATE steam_queue_jobs SET state = CASE WHEN key IS NULL THEN 1 ELSE 0 END WHERE id = ANY(ARRAY(
     SELECT id FROM steam_queue_jobs WHERE state = 5 AND run_at <= now() ORDER BY run_at LIMIT batch_size FOR UPDATE SKIP LOCKED));

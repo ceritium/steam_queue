@@ -164,7 +164,7 @@ module SteamQueue
 
     private
       def enqueue_callback(data, keep_errors)
-        self.class.transaction(requires_new: true) { build_callback(data) } if data
+        savepoint { build_callback(data) } if data
       rescue *TEMPORARY_ERRORS
         raise
       rescue *ERRORS => error
@@ -176,11 +176,19 @@ module SteamQueue
         self.class.current_transaction.after_commit { SteamQueue.failed(job.id, error) }
       end
 
+      # Active Record puts it off until the next query, but not for its own ones about the tables, which can also fail
+      def savepoint
+        self.class.transaction(requires_new: true) do
+          self.class.with_connection(&:materialize_transactions)
+          yield
+        end
+      end
+
       def build_callback(data)
         job = ActiveJob::Base.deserialize(data)
         begin
           # For its callbacks. An error of SQL would abort the whole transaction.
-          self.class.transaction(requires_new: true) { job.send(:deserialize_arguments_if_needed) }
+          savepoint { job.send(:deserialize_arguments_if_needed) }
         rescue ActiveJob::DeserializationError
           # It's the job who handles it
         end

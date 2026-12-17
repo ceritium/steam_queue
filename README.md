@@ -306,6 +306,10 @@ bin/rails db:migrate
 
 Migrate before you deploy the workers: the new ones don't start until the tables are up to date, and the old ones go on working meanwhile.
 
+## Schemas per tenant
+
+Create the tables only in the schema that all the tenants share, e.g. `public`, and keep it in their `search_path`. A job that changes the `search_path` must restore it, as any other job can get its connection later.
+
 ## Development
 
 To change the tables or `functions.sql`, add a migration to `lib/generators/steam_queue/migrations` that also sets the new version in the comment of `steam_queue_jobs` and runs `SteamQueue::Functions.install`. The workers of the previous version must work with the new functions: add arguments with a default value, and columns at the end.

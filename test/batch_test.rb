@@ -276,11 +276,11 @@ class BatchTest < SteamQueue::TestCase
   class BrokenRecord < ActiveRecord::Base
     include GlobalID::Identification
     self.table_name = "events"
-    def self.find(id) = where("missing_column = 1").load
   end
 
   test "a batch finishes even if the arguments of its callback can't be loaded because of SQL" do
     record = BrokenRecord.create!(name: "a")
+    BrokenRecord.table_name = "missing"
     stub(GlobalID, :app, -> { "test" }) do
       batch = Batch.enqueue(on_finish: RecordJob.new(record)) { RecordJob.perform_later("a") }
       drain
