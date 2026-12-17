@@ -17,6 +17,12 @@ class InterruptionTest < SteamQueue::TestCase
     rescue_from(SteamQueue::WorkerStopped) { |error| Event.create!(name: error.message) }
   end
 
+  class RetryArgumentsJob < ApplicationJob
+    retry_on ActiveJob::DeserializationError, wait: 0
+
+    def perform(date) = Event.create!(name: date.to_s)
+  end
+
   # Claims the next job and leaves it halfway
   def interrupt(crashed:)
     process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
@@ -42,6 +48,15 @@ class InterruptionTest < SteamQueue::TestCase
     drain
     assert_empty Event.names
     assert Job.sole.failed?
+  end
+
+  test "failing to load its arguments doesn't repeat it" do
+    RetryArgumentsJob.perform_later(Date.new(2026))
+    interrupt(crashed: true)
+    stub(ActiveJob::Serializers::DateSerializer.instance, :deserialize, ->(_) { raise "connection lost" }) do
+      with_worker { wait_until { Job.where.not(state: :failed).none? } }
+    end
+    assert_match(/\ASteamQueue::WorkerDied/, Job.sole.error)
   end
 
   test "the job can be retried, up to a number of attempts" do

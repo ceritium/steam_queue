@@ -4,7 +4,10 @@ module SteamQueue
   # Enqueues recurring jobs from any worker. When each one runs next is kept in the database,
   # so a run that was due while no worker was alive is enqueued by the first one that comes back.
   class Recurring
-    Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule, :cron)
+    # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
+    TAKEOVER_AFTER = 60
+
+    Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
     class Record < ActiveRecord::Base
       self.table_name = "steam_queue_recurring"
@@ -29,12 +32,12 @@ module SteamQueue
       Record.where.not(key: @tasks.keys).where("next_run_at < now() - interval '7 days'").delete_all
 
       @tasks.each_value do |task|
-        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task, Time.current) }
+        record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, Time.current) }
         next if record.schedule == task.schedule
 
         record.with_lock do
           perform_later(task) if due.exists?(key: task.key)
-          schedule(record, task, Time.current).save!
+          schedule(record, task.schedule, Time.current).save!
         end
       end
     end
@@ -51,15 +54,14 @@ module SteamQueue
 
     private
       def build(key, options)
-        cron = Fugit.parse(options[:schedule].to_s)
-        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless cron.is_a?(Fugit::Cron)
+        raise ArgumentError, "Recurring task #{key} has an invalid schedule: #{options[:schedule].inspect}" unless Fugit.parse(options[:schedule].to_s).is_a?(Fugit::Cron)
 
         job_class = options[:class].to_s.safe_constantize
         raise ArgumentError, "Recurring task #{key} needs the class of a job, got #{options[:class].inspect}" unless job_class.respond_to?(:perform_later)
 
         arguments = Array.wrap(options[:args]).dup
         keywords = arguments.extract_options!.symbolize_keys
-        Task.new(key:, job_class:, arguments:, keywords:, cron:, options: options.slice(:queue, :priority), schedule: options[:schedule])
+        Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s)
       end
 
       def due
@@ -72,11 +74,12 @@ module SteamQueue
         Record.transaction do
           if record = due.lock("FOR UPDATE SKIP LOCKED").select("*, now() AS database_now").find_by(key: key)
             task = @tasks[key]
-            # Another worker has a newer configuration, or an older one, during a deploy. The last one to start decides.
-            next if record.schedule != task.schedule
+            # Another worker has a newer configuration, or an older one, during a deploy. The last one to start decides the
+            # schedule, even if it's gone, e.g. because the deploy was rolled back.
+            next if record.schedule != task.schedule && record.next_run_at > record.database_now - TAKEOVER_AFTER
 
             perform_later(task)
-            schedule(record, task, record.database_now).save!
+            schedule(record, record.schedule, record.database_now).save!
           end
         end
       end
@@ -88,9 +91,9 @@ module SteamQueue
       end
 
       # From the database's time: on a host whose clock is behind, its own could give the same run again
-      def schedule(record, task, from)
-        record.schedule = task.schedule
-        record.next_run_at = task.cron.next_time(from.in_time_zone).to_t
+      def schedule(record, schedule, from)
+        record.schedule = schedule
+        record.next_run_at = Fugit.parse(schedule).next_time(from.in_time_zone).to_t
         record
       end
   end

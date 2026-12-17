@@ -56,7 +56,7 @@ Idle workers look for jobs every 0.1 s (`polling_interval`). To run them as soon
 SteamQueue.listen_notify = true
 ```
 
-Each worker then keeps one more connection, outside the pool. Polling remains as a fallback and for scheduled jobs, so you can raise `polling_interval` if those can wait. Behind PgBouncer in transaction mode notifications don't arrive, and workers just poll.
+Each worker then keeps one more connection, outside the pool. Polling remains as a fallback, for scheduled jobs, and for those that get their slot from another worker, so you can raise `polling_interval` if those can wait. Behind PgBouncer in transaction mode notifications don't arrive, and workers just poll.
 
 The notification is sent after the commit, as an extra query, because `NOTIFY` inside a transaction serializes commits across the server.
 
@@ -185,13 +185,13 @@ production:
 
 Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own.
 
-The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back.
+The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back. If workers have different schedules for a task, the last one to start decides.
 
 ## Failures
 
 A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.
 
-- A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again.
+- A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again. If a `before_enqueue` aborts the retry, it fails too.
 - If a worker dies, or stops before a job ends, the job may have run in part, so it isn't run again. Another worker raises `SteamQueue::WorkerDied` or `SteamQueue::WorkerStopped` in its place, and it fails unless it [handles the error](#interrupted-jobs).
 - A job that leaves a transaction open fails, as its changes are rolled back.
 - Every execution is [recorded](#history), with its error.

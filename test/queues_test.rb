@@ -44,9 +44,10 @@ class QueuesTest < SteamQueue::TestCase
     assert_equal [ %w[ m_known m_ready ] ], groups("m_*", known: %w[ m_known other ]).map(&:sort)
   end
 
-  test "rejects empty names" do
+  test "rejects empty names and lists in a string" do
     assert_raises(ArgumentError) { SteamQueue::Queues.new([ "a", "" ]) }
     assert_raises(ArgumentError) { SteamQueue::Queues.new("-") }
+    assert_raises(ArgumentError) { SteamQueue::Queues.new("a, b") }
   end
 
   test "takes jobs in the order of the list, and by priority inside each entry" do

@@ -51,6 +51,20 @@ class RecurringTest < SteamQueue::TestCase
     assert_operator Record.first.next_run_at, :>, Time.now
   end
 
+  test "a schedule set by a worker that's gone doesn't stop the task" do
+    old = recurring.tap(&:sync)
+    recurring(schedule: "0 4 * * *").sync
+    Record.update_all("next_run_at = now() - interval '30 seconds'")
+    old.enqueue_due
+    assert_equal 0, Job.count
+
+    miss_runs
+    old.enqueue_due
+    assert_equal 1, Job.count
+    assert_equal "0 4 * * *", Record.first.schedule
+    assert_equal 4, Record.first.next_run_at.localtime.hour
+  end
+
   test "schedules use the application's time zone unless they have their own" do
     Time.use_zone("Asia/Tokyo") do
       recurring.sync

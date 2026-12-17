@@ -138,6 +138,7 @@ module SteamQueue
         times = [ @polling_interval ]
         times << SETTLE_INTERVAL unless @unsettled_batches.empty?
         times << (@next_admission - now).clamp(0, nil) unless admitted
+        times << (@next_full_claim - now).clamp(0, nil) if @partial_claim
         times.min
       end
 
@@ -152,10 +153,11 @@ module SteamQueue
       # The jobs that got the slot of one that finished here are often before it, but their ids are known.
       def claim
         capacity = @pool.available
+        @partial_claim = capacity.positive? && now < @next_full_claim
         return if capacity.zero?
 
         @granted_ids << @granted.pop until @granted.empty?
-        if now >= @next_full_claim
+        if !@partial_claim
           @granted_ids.clear
           jobs = backing_off(->(time) { @next_full_claim = time }) do
             @groups = @queues.groups(@last_claimed.keys - [ "*" ])
@@ -186,12 +188,10 @@ module SteamQueue
         outcome, error = :failed, ThreadKilled.new("The job killed the thread that ran it")
         outcome, error, retries = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
       ensure
-        begin
-          finish(id, process_id, outcome, error, retries || [])
-          @unsettled_batches[batch_id] = true if batch_id && !batch_callback
-        ensure
-          @running.delete([ process_id, id ])
-        end
+        finish(id, process_id, outcome, error, retries || [])
+        @unsettled_batches[batch_id] = true if batch_id && !batch_callback
+        # Not if it couldn't finish, or it would be taken for a lost claim and run again
+        @running.delete([ process_id, id ])
       end
 
       def execute

@@ -37,6 +37,29 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = Event.create!(name: "deferred")
   end
 
+  class UniqueJob < ApplicationJob
+    before_enqueue { throw :abort if SteamQueue::Job.any? }
+  end
+
+  class UniqueRetryJob < UniqueJob
+    retry_on StandardError, wait: 0
+    def perform = raise("boom")
+  end
+
+  class UniqueRescueJob < UniqueJob
+    rescue_from(StandardError) { retry_job }
+    def perform = raise("boom")
+  end
+
+  class UniqueContinuableJob < UniqueJob
+    include ActiveJob::Continuable
+
+    def perform
+      step(:one) { }
+      step(:two) { raise "boom" }
+    end
+  end
+
   class SecretJob < ApplicationJob
     self.log_arguments = false
     def perform(secret) = Event.create!(name: secret.inspect)
@@ -114,6 +137,27 @@ class LostJobsTest < SteamQueue::TestCase
     with_worker(threads: 1, heartbeat_interval: 0.1) { wait_until(5) { Event.any? && Job.running.none? } }
     assert_equal %w[ failed failed ], states
     assert_match(/thread/, Job.first.error)
+  end
+
+  test "a job whose thread dies while it's finishing it isn't repeated" do
+    RecordJob.perform_later("a")
+    killed = false
+    finish = Job.method(:finish)
+    stub(Job, :finish, ->(*args, **options) { killed ? finish.call(*args, **options) : (killed = true) && Thread.exit }) do
+      with_worker(heartbeat_interval: 0.1) { wait_until { killed } and sleep 0.5 }
+    end
+    assert_equal [ "a" ], Event.names
+    drain
+    assert_equal [ "a" ], Event.names
+    assert_match(/WorkerStopped/, Job.sole.error)
+  end
+
+  { UniqueRetryJob => /boom/, UniqueRescueJob => /aborted its retry/, UniqueContinuableJob => /boom/ }.each do |job_class, error|
+    test "#{job_class.name.demodulize}, whose callback aborts its retry, fails" do
+      job_class.perform_later
+      drain
+      assert_match error, Job.failed.sole.error
+    end
   end
 
   test "a worker whose reactor was killed stops, and counts it as a crash" do

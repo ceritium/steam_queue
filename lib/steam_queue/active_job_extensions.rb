@@ -16,6 +16,7 @@ module SteamQueue
 
           super
           return unless execution&.of?(self)
+          raise exception unless successfully_enqueued?
 
           exception.is_a?(ActiveJob::Continuation::Interrupt) ? execution.handled(:interrupted, nil) : execution.handled(:retried, exception)
         end
@@ -25,16 +26,29 @@ module SteamQueue
     module Interruptions
       private
         def _perform_job
-          execution = SteamQueue::Execution.current
-          error = execution.interruption if execution&.of?(self)
-          return super unless error
+          return super unless error = interruption
 
-          # What Active Job does with any other error
-          if execution.interrupted_after_advancing? && is_a?(ActiveJob::Continuable) && resume_errors_after_advancing?
-            resume_job(error)
-          else
-            raise error, error.message, []
-          end
+          resume_interrupted? ? resume_job(error) : raise(error, error.message, [])
+        end
+
+        # A retry_on for the error of its arguments, even as the cause of another, would repeat the job
+        def deserialize_arguments_if_needed
+          super
+        rescue
+          error = interruption
+          raise if error.nil? || resume_interrupted?
+
+          raise error, error.message, [], cause: nil
+        end
+
+        def interruption
+          execution = SteamQueue::Execution.current
+          execution.interruption if execution&.of?(self)
+        end
+
+        # What Active Job does with any other error
+        def resume_interrupted?
+          SteamQueue::Execution.current.interrupted_after_advancing? && is_a?(ActiveJob::Continuable) && resume_errors_after_advancing?
         end
     end
 
@@ -66,7 +80,14 @@ module SteamQueue
     HANDLED.each do |event, outcome|
       ActiveSupport::Notifications.subscribe(event) do |*, payload|
         execution = SteamQueue::Execution.current
-        execution.handled(outcome, payload[:error]) if execution&.of?(payload[:job])
+        next unless execution&.of?(payload[:job])
+
+        # A callback of the job can abort the retry, and the job would be lost
+        if outcome == :retried && !payload[:job].successfully_enqueued?
+          execution.handled(:failed, payload[:error] || ActiveJob::EnqueueError.new("A callback of the job aborted its retry"))
+        else
+          execution.handled(outcome, payload[:error])
+        end
       end
     end
   end

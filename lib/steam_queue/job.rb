@@ -53,8 +53,8 @@ module SteamQueue
 
         names = ranks.map(&:first)
         sql = sanitize_sql([
-          "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ARRAY[?]::int[], ?, ARRAY[?]::int[], ARRAY[?]::bigint[], ARRAY[?]::bigint[])",
-          process_id, names, ranks.map(&:last), limit, names.map { |name| after[name]&.first }, names.map { |name| after[name]&.last }, granted
+          "SELECT * FROM steam_queue_claim(?, ARRAY[?]::text[], ARRAY[?]::int[], ?, ARRAY[?]::int[], ARRAY[?]::bigint[], ?::bigint[])",
+          process_id, names, ranks.map(&:last), limit, names.map { |name| after[name]&.first }, names.map { |name| after[name]&.last }, "{#{granted.join(",")}}"
         ])
         with_connection { |connection| connection.select_rows(sql, "SteamQueue Claim") }
       end

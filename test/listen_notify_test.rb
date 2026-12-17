@@ -64,6 +64,21 @@ class ListenNotifyTest < SteamQueue::TestCase
     SteamQueue::Functions.define_singleton_method(:call, call)
   end
 
+  test "a notification that comes too soon after looking at all the queues isn't put off until the next poll" do
+    claim = Job.method(:claim)
+    slow = ->(*args, **options) { sleep 0.02 if options.empty?; claim.call(*args, **options) }
+    stub(Job, :claim, slow) do
+      with_worker(threads: 2, polling_interval: 30) do
+        wait_until { listener_pids.any? }
+        sleep 0.3
+        RecordJob.perform_later("a")
+        assert_runs_soon "a"
+        RecordJob.set(priority: -1).perform_later("b")
+        assert_runs_soon "b"
+      end
+    end
+  end
+
   { threads: 2, fibers: 2 }.each do |pool, size|
     test "wakes up the worker, also after losing the connection, with #{pool}" do
       with_worker(pool => size, queues: "default", polling_interval: 30) do

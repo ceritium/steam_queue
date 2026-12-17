@@ -4,7 +4,7 @@ module SteamQueue
   class Queues
     def initialize(list)
       @names = Array(list).map { |name| name.to_s.strip }
-      raise ArgumentError, "Invalid queues: #{@names.inspect}" if @names.intersect?([ "", "-" ])
+      raise ArgumentError, "Invalid queues: #{@names.inspect}" if @names.any? { |name| name.in?([ "", "-" ]) || name.include?(",") }
 
       excluded, included = @names.partition { |name| name.start_with?("-") }
       @excluded = excluded.map { |name| matcher(name.delete_prefix("-")) }
