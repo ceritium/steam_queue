@@ -30,7 +30,19 @@ Decisions made without discussing them, and doubts to settle before a first rele
 15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or at the next heartbeat if the key was left without any. Is that enough, or should that be forbidden with a trigger?
 16. **Upgrades**: each change of the tables or the functions is a migration. Old workers run with the new functions during a deploy, which only works if each change is compatible with the previous version. Nothing checks that yet.
 17. **Executions are kept for a day**, like Solid Queue's finished jobs; GoodJob keeps them for 14. They include the arguments, unless the job has `log_arguments = false` or with `SteamQueue.record_arguments = false`. Should they be left out by default? There's no dashboard.
-18. **Queues**: wildcards and priorities between them (see Ideas in the README).
+18. **Queues: order, weights and wildcards.** Measured with a prototype and a million ready jobs (ms per claim of 5, median):
+
+    | Queues | `*` | List by priority (today) | List in order | Find the names for a wildcard |
+    |---:|---:|---:|---:|---:|
+    | 3 | 0.11 | 0.14 | 0.12 | 0.07 |
+    | 10 | 0.11 | 0.19 | 0.14 | 0.10 |
+    | 100 | 0.12 | 1.24 | 0.57 | 0.58 |
+    | 1000 | 0.11 | 10.74 | 2.80 | 5.86 |
+
+    - Order costs nothing, but needs a cursor for each queue instead of one for all.
+    - Weights can be the same query with the list shuffled by weight before each claim, as Sidekiq does.
+    - Finding the names takes 33 ms with 200,000 finished jobs that can't be cleaned up because of a long transaction. They should be remembered and looked for from time to time, not in each claim.
+    - Should a list mean order, as in Solid Queue, or priority, as today and in GoodJob?
 19. **PgBouncer** in transaction mode should work, without `LISTEN`/`NOTIFY`, but hasn't been tested.
 20. **Partitioned tables.** Not for the queue: partitioning by state would move the row to another partition in each change, which costs more than a partial index. For the history, partitions by day would delete old jobs by dropping a table. Not needed yet, as someone has to create the partitions: a worker deletes about 300,000 old jobs per second on a laptop.
 21. **Interrupted jobs fail unless they handle the error**, also when a deploy cuts them off. Solid Queue, GoodJob and Sidekiq run them again in that case. An interrupted job keeps its slot until a worker of its queue has a free thread to raise the error.
