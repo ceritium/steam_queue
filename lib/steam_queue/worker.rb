@@ -138,29 +138,33 @@ module SteamQueue
       end
 
       def perform(id, process_id, payload, batch_id, batch_callback)
-        error = execute { Execution.new(id, process_id, payload, batch_id, batch_callback).perform }
-        finish(id, process_id, error)
+        outcome, error = execute { Execution.new(id, process_id, payload, batch_id, batch_callback) }
+        finish(id, process_id, outcome, error && describe(error))
         @unsettled_batches[batch_id] = true if batch_id && !batch_callback
       ensure
         @running.delete([ process_id, id ])
       end
 
-      # Returns the error, if any, as text
       def execute
-        yield
-        nil
+        execution = yield
+        execution.perform
+        [ execution.outcome, execution.error ]
       rescue Exception => error
-        # PostgreSQL rejects invalid UTF-8 and null bytes
+        [ :failed, error ]
+      end
+
+      # PostgreSQL rejects invalid UTF-8 and null bytes
+      def describe(error)
         [ "#{error.class}: ".b, error.message.b, "\n".b, Array(error.backtrace).join("\n").b ].join.force_encoding("UTF-8").scrub.delete("\0")
       end
 
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
-      def finish(id, process_id, error)
+      def finish(id, process_id, outcome, error)
         delay = 0.1
         begin
           return if @abandoned
 
-          granted = Job.finish(id, process_id, error)
+          granted = Job.finish(id, process_id, outcome, error)
           @granted << granted if granted&.positive?
         rescue => failure
           SteamQueue.report(failure)
@@ -182,7 +186,7 @@ module SteamQueue
 
         SteamQueue.silence do
           Batch.sweep
-          FinishedJob.clear(SteamQueue.keep_finished_jobs_for.ago) if SteamQueue.keep_finished_jobs_for
+          ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) if SteamQueue.keep_executions_for
         end
         reap
       end

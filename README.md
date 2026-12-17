@@ -165,18 +165,33 @@ Jobs run **at least once**, so they must be idempotent.
 
 - A job that raises, after its `retry_on`, stays in `SteamQueue::Job.failed` with its error. `job.retry!` enqueues it again.
 - If a worker dies, its jobs keep their slot and run again right away if it had a supervisor, or after 60 s without a heartbeat. A job that kills 3 workers is marked as failed.
-- Finished jobs are deleted, unless you [keep them](#history).
+- Every execution is [recorded](#history), with its error.
 - A job that advances its continuation starts again from zero crashes.
 
 ## History
 
+Each execution of a job is recorded in `SteamQueue::ExecutionRecord` when it ends, in the same transaction:
+
 ```ruby
-SteamQueue.keep_finished_jobs_for = 7.days
+SteamQueue::ExecutionRecord.where(active_job_id: job.job_id).order(:id).pluck(:outcome, :started_at, :finished_at, :error)
 ```
 
-Finished jobs are then moved to `SteamQueue::FinishedJob`, with their arguments, times, queue, key and batch, and deleted after that time by the workers. They have their own table, so the history doesn't slow the queue down as it grows.
+| Outcome | |
+|---|---|
+| `succeeded` | |
+| `retried` | Raised an error handled by `retry_on`, or called `retry_job` |
+| `discarded` | By `discard_on`, or by the block of `retry_on` |
+| `failed` | It's now in `SteamQueue::Job.failed` |
+| `crashed` | Its worker died. `finished_at` is when that was noticed |
+| `interrupted` | Its worker stopped before it ended |
 
-Each attempt of a job with `retry_on` is a row, with the same `active_job_id`. Failed jobs aren't moved: they stay in `SteamQueue::Job.failed` until they are retried or deleted.
+It also has the arguments, queue, priority, key, batch and process. Jobs waiting or running aren't there, but in `SteamQueue::Job`.
+
+Workers delete the records after a day. To change it, or to record nothing:
+
+```ruby
+SteamQueue.keep_executions_for = 7.days # or nil
+```
 
 ## Long transactions
 

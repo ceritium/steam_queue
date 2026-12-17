@@ -1,9 +1,13 @@
 module SteamQueue
-  # The history, if SteamQueue.keep_finished_jobs_for is set
-  class FinishedJob < ActiveRecord::Base
-    self.table_name = "steam_queue_finished_jobs"
+  # The record of a past execution of a job, kept for SteamQueue.keep_executions_for.
+  # A job has several if it was retried, or if its worker died. While it runs, it's only in SteamQueue::Job.
+  class ExecutionRecord < ActiveRecord::Base
+    self.table_name = "steam_queue_executions"
 
     BATCH_SIZE = 5000
+
+    # Also hardcoded in functions.sql
+    enum :outcome, { succeeded: 0, failed: 1, retried: 2, discarded: 3, crashed: 4, interrupted: 5 }
 
     class << self
       # For up to a second, as the worker that does it isn't claiming jobs. Deletes far faster than jobs finish.
@@ -16,9 +20,10 @@ module SteamQueue
 
     def job_class = payload["job_class"]
 
-    # Each retry is enqueued as another job with the same active_job_id
+    # Active Job's count, which doesn't include the ones that crashed
     def attempt = payload["executions"] + 1
 
+    # If it crashed, it includes the time it took to notice
     def duration = finished_at - started_at
   end
 end

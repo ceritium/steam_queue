@@ -13,11 +13,11 @@ module SteamQueue
       end
 
       def release(id, crashed: false, max_crashes: 0)
-        Functions.call("steam_queue_release(?, ?, ?)::text", id, crashed, max_crashes)
+        Functions.call("steam_queue_release(?, ?, ?, ?)::text", id, crashed, max_crashes, !!SteamQueue.keep_executions_for)
       end
 
       def reap(alive_threshold, max_crashes)
-        Functions.call("steam_queue_reap(?::float8, ?)", alive_threshold.to_f, max_crashes)
+        Functions.call("steam_queue_reap(?::float8, ?, ?)", alive_threshold.to_f, max_crashes, !!SteamQueue.keep_executions_for)
       end
     end
   end

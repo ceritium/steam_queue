@@ -37,8 +37,8 @@ module SteamQueue
       end
 
       # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0
-      def finish(id, process_id, error = nil)
-        Functions.call("steam_queue_finish(?, ?, ?::text, ?)", id, process_id, error, !!SteamQueue.keep_finished_jobs_for)
+      def finish(id, process_id, outcome = :succeeded, error = nil)
+        Functions.call("steam_queue_finish(?, ?, ?, ?::text, ?)", id, process_id, ExecutionRecord.outcomes.fetch(outcome), error, !!SteamQueue.keep_executions_for)
       end
 
       private

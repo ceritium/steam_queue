@@ -3,7 +3,7 @@
 #   PGHOST=... BUNDLE_GEMFILE=benchmark/Gemfile bundle exec ruby benchmark/run.rb
 #
 # REPETITIONS (3), SCALE (1) multiplies the number of jobs, ONLY filters scenarios by name,
-# SYSTEMS chooses them.
+# SYSTEMS chooses them. HISTORY=0 makes them delete the jobs that ran.
 # PAUSE seconds between runs, for laptops that throttle when they get hot.
 require "json"
 require "open3"

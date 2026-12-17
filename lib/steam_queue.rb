@@ -12,7 +12,7 @@ module SteamQueue
   autoload :Job, "steam_queue/job"
   autoload :Batch, "steam_queue/batch"
   autoload :Execution, "steam_queue/execution"
-  autoload :FinishedJob, "steam_queue/finished_job"
+  autoload :ExecutionRecord, "steam_queue/execution_record"
   autoload :ProcessRecord, "steam_queue/process_record"
   autoload :Listener, "steam_queue/listener"
   autoload :Notifier, "steam_queue/notifier"
@@ -31,8 +31,8 @@ module SteamQueue
     # Whether enqueueing notifies idle workers, instead of having them wait for their next poll
     attr_accessor :listen_notify
 
-    # How long finished jobs are kept, in SteamQueue::FinishedJob. Nil deletes them as they finish.
-    attr_accessor :keep_finished_jobs_for
+    # How long the record of each execution is kept, in SteamQueue::ExecutionRecord. Nil doesn't record them.
+    attr_accessor :keep_executions_for
 
     # How long finished batches are kept, unless they still have jobs
     attr_accessor :keep_batches_for
@@ -58,5 +58,6 @@ module SteamQueue
     end
   end
 
+  self.keep_executions_for = 1.day
   self.keep_batches_for = 1.day
 end

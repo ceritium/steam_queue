@@ -15,6 +15,9 @@ module SteamQueue
           raise exception if exception.is_a?(StandardError) && execution&.of?(self) && !execution.advanced?
 
           super
+          return unless execution&.of?(self)
+
+          exception.is_a?(ActiveJob::Continuation::Interrupt) ? execution.handled(:interrupted, nil) : execution.handled(:retried, exception)
         end
     end
 
@@ -37,6 +40,16 @@ module SteamQueue
       def perform_all_later(*jobs)
         jobs.flatten.each { |job| Enqueuing.validate!(job) }
         super
+      end
+    end
+
+    # Events of the errors that a job handles with retry_on or discard_on
+    HANDLED = { "enqueue_retry.active_job" => :retried, "retry_stopped.active_job" => :discarded, "discard.active_job" => :discarded }
+
+    HANDLED.each do |event, outcome|
+      ActiveSupport::Notifications.subscribe(event) do |*, payload|
+        execution = SteamQueue::Execution.current
+        execution.handled(outcome, payload[:error]) if execution&.of?(payload[:job])
       end
     end
   end

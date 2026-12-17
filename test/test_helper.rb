@@ -47,7 +47,7 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
 
   setup do
     ActiveRecord::Base.with_connection do |connection|
-      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_batches, steam_queue_finished_jobs, events RESTART IDENTITY")
+      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_batches, steam_queue_executions, events RESTART IDENTITY")
     end
   end
 

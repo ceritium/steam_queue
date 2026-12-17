@@ -6,7 +6,7 @@ module SteamQueue
 
     PROGRESS_INTERVAL = 5
 
-    attr_reader :id, :process_id, :batch_id, :batch_callback
+    attr_reader :id, :process_id, :batch_id, :batch_callback, :outcome, :error
 
     def self.current
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution]
@@ -20,6 +20,12 @@ module SteamQueue
       @batch_callback = batch_callback
       @initial = @committed = @written = @data["continuation"] || {}
       @written_at = now
+      @outcome = :succeeded
+    end
+
+    # For the errors that Active Job handles, which don't reach the worker
+    def handled(outcome, error)
+      @outcome, @error = outcome, error
     end
 
     def perform

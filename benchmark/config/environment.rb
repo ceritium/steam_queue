@@ -4,6 +4,8 @@ require "active_job/railtie"
 
 SYSTEM = ENV.fetch("SYSTEM")
 QUEUE = SYSTEM[/\A[a-z]+_[a-z]+/]
+# All of them keep by default the jobs that ran
+HISTORY = ENV["HISTORY"] != "0"
 require QUEUE
 
 class BenchmarkApp < Rails::Application
@@ -16,13 +18,12 @@ class BenchmarkApp < Rails::Application
 
   if QUEUE == "steam_queue"
     SteamQueue.listen_notify = SYSTEM.end_with?("listen")
-    SteamQueue.keep_finished_jobs_for = 1.day if SYSTEM.end_with?("history")
+    SteamQueue.keep_executions_for = nil unless HISTORY
   end
 
-  # Steam Queue doesn't keep finished jobs, so the others don't either
-  config.solid_queue.preserve_finished_jobs = false if QUEUE == "solid_queue"
+  config.solid_queue.preserve_finished_jobs = HISTORY if QUEUE == "solid_queue"
   if QUEUE == "good_job"
-    config.good_job = { preserve_job_records: false, execution_mode: :external, logger: Logger.new(nil) }
+    config.good_job = { preserve_job_records: HISTORY, execution_mode: :external, logger: Logger.new(nil) }
     config.good_job[:lock_strategy] = :skiplocked if SYSTEM.end_with?("skiplocked")
   end
 end

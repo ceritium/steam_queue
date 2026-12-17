@@ -29,16 +29,20 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.index :active_job_id
     end
 
-    create_table :steam_queue_finished_jobs do |t|
+    create_table :steam_queue_executions do |t|
+      t.bigint :job_id, null: false
       t.string :active_job_id, null: false
       t.string :queue, null: false
       t.integer :priority, null: false
       t.string :key
       t.bigint :batch_id
+      t.bigint :process_id, null: false
+      t.integer :outcome, null: false, limit: 2
       t.timestamptz :created_at, null: false
       t.timestamptz :started_at, null: false
-      t.timestamptz :finished_at, null: false
+      t.timestamptz :finished_at, null: false, default: -> { "clock_timestamp()" }
       t.json :payload, null: false
+      t.text :error
 
       t.index :finished_at
       t.index :active_job_id

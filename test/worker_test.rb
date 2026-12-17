@@ -91,7 +91,7 @@ module WorkerTests
       with_worker(heartbeat_interval: 0.1, **pool) do |worker|
         wait_until { Event.any? }
         pruned = worker.process_id
-        SteamQueue::Functions.call("steam_queue_release(?, true, 3)::text", pruned)
+        SteamQueue::Functions.call("steam_queue_release(?, true, 3, true)::text", pruned)
         wait_until { worker.process_id != pruned }
         wait_until { Job.none? }
       end

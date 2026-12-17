@@ -90,6 +90,10 @@ class StressTest < SteamQueue::TestCase
       deaths.each { |pid, at| Run.where(pid: pid).update_all([ "ended_at = least(ended_at, ?::timestamptz)", at ]) }
       assert_equal PRODUCERS * TRANSACTIONS * 3, Run.distinct.count(:job_id)
       assert_equal 0, Job.count
+      executions = SteamQueue::ExecutionRecord.group(:job_id, :outcome).count
+      assert_equal [ 1 ] * (PRODUCERS * TRANSACTIONS * 3), executions.select { |(_, outcome), _| outcome == "succeeded" }.values
+      recorded = executions.each_with_object(Hash.new(0)) { |((id, _), count), total| total[id] += count }
+      assert_empty Run.group(:job_id).count.select { |id, runs| runs > recorded[id] }
       assert_empty File.read(@errors.path)
       assert_equal 0, starts_over_limit
     end
