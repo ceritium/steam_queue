@@ -73,6 +73,8 @@ module SteamQueue
           SteamQueue.report(error)
         end
 
+        return unless SteamQueue.keep_batches_for
+
         where(id: finished.where(finished_at: ...SteamQueue.keep_batches_for.ago)
           .where("NOT EXISTS (SELECT FROM steam_queue_jobs WHERE batch_id = steam_queue_batches.id)").limit(1000)).delete_all
       end
@@ -128,7 +130,7 @@ module SteamQueue
     # Puts the failed jobs back in the queue. The batch finishes again, and enqueues its callbacks again, after them.
     def retry!
       transaction do
-        jobs.failed.update_all("state = CASE WHEN key IS NULL THEN #{Job.states[:ready]} ELSE #{Job.states[:arriving]} END, error = NULL, crashes = 0")
+        jobs.failed.update_all("state = CASE WHEN key IS NULL THEN #{Job.states[:ready]} ELSE #{Job.states[:arriving]} END, error = NULL, crashes = 0, process_id = NULL")
           .tap { |retried| reopen if retried.positive? }
       end
     end
@@ -157,8 +159,7 @@ module SteamQueue
 
         job = ActiveJob::Base.deserialize(data)
         job.job_id = SecureRandom.uuid
-        # Not through #enqueue, which could defer it until after the commit and lose it
-        job.run_callbacks(:enqueue) { Job.enqueue_all([ job ], batch_id: id, batch_callback: true) }
+        Job.enqueue_now(job, batch_id: id, batch_callback: true)
       end
   end
 end

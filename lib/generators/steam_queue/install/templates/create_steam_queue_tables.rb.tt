@@ -2,10 +2,11 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
   def change
     create_table :steam_queue_jobs do |t|
       t.string :active_job_id, null: false
-      t.string :queue, null: false
+      # Limited so that they always fit in the indexes: a longer one would fail once the job is already enqueued
+      t.string :queue, null: false, limit: 255
       t.integer :priority, null: false, default: 0
       t.integer :state, null: false, limit: 2
-      t.string :key
+      t.string :key, limit: 512
       t.integer :key_limit
       t.bigint :process_id
       t.integer :crashes, null: false, default: 0
@@ -16,6 +17,8 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.timestamptz :created_at, null: false, default: -> { "now()" }
       # json rather than jsonb, which rejects null bytes
       t.json :payload, null: false
+      # If it must be recorded without its arguments
+      t.json :recorded_payload
       t.text :error
 
       t.index [ :priority, :id ], where: "state = 1", name: "index_steam_queue_jobs_ready"
@@ -49,7 +52,7 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
     end
 
     create_table :steam_queue_keys, id: false do |t|
-      t.string :key, null: false, primary_key: true
+      t.string :key, null: false, limit: 512, primary_key: true
       t.integer :job_limit
       t.integer :limit_override
       t.bigint :limit_job_id, null: false, default: 0
@@ -92,7 +95,8 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       direction.down do
         execute <<~SQL
           DROP FUNCTION IF EXISTS steam_queue_fill, steam_queue_admit, steam_queue_claim, steam_queue_finish,
-            steam_queue_release, steam_queue_reap, steam_queue_set_limit, steam_queue_in_use
+            steam_queue_release, steam_queue_reap, steam_queue_set_limit, steam_queue_in_use,
+            steam_queue_hand_over, steam_queue_reprioritize
         SQL
       end
     end

@@ -49,9 +49,20 @@ class SupervisorTest < SteamQueue::TestCase
     assert pids.none? { |pid| alive?(pid) }
   end
 
-  test "replaces a dead worker and runs its jobs again without waiting for the heartbeats" do
+  test "replaces a dead worker, and its jobs fail without waiting for the heartbeats" do
     PidJob.perform_later(30)
     supervise({ threads: 1 })
+    wait_until { Event.any? }
+    dead = worker_pids
+    Process.kill(:KILL, *dead)
+    wait_until { Job.failed.any? && worker_pids.any? }
+    assert_empty dead & worker_pids
+    assert_equal 1, Event.count
+  end
+
+  test "or runs them again, if they can be repeated" do
+    PidJob.perform_later(30)
+    supervise({ threads: 1, max_crashes: 3 })
     wait_until { Event.any? }
     dead = Event.names.first.to_i
     Process.kill(:KILL, dead)
@@ -62,12 +73,12 @@ class SupervisorTest < SteamQueue::TestCase
     assert_equal 1, Job.first.crashes
   end
 
-  test "kills the workers that don't stop in time, and gives their jobs back" do
+  test "kills the workers that don't stop in time, and their jobs fail" do
     PidJob.perform_later(30)
     supervise({ shutdown_timeout: 0.1 })
     wait_until { Event.any? }
     stop(:TERM)
-    assert_equal [ [ "ready", 0 ] ], Job.pluck(:state, :crashes)
+    assert_equal [ [ "failed", 0 ] ], Job.pluck(:state, :crashes)
   end
 
   test "workers stop if the supervisor dies" do

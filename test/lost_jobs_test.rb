@@ -1,0 +1,352 @@
+require "test_helper"
+require "active_job/continuable"
+
+# Ways to lose a job, or to stop the others from running
+class LostJobsTest < SteamQueue::TestCase
+  Record = SteamQueue::Recurring::Record
+  ProcessRecord = SteamQueue::ProcessRecord
+
+  class OddError < StandardError
+    cattr_accessor :text
+    def message = text == :raise ? raise("no message") : text
+  end
+
+  class OddErrorJob < ApplicationJob
+    def perform = raise(OddError)
+  end
+
+  class KillerJob < ApplicationJob
+    def perform = Thread.exit
+  end
+
+  class LeakyJob < ApplicationJob
+    def perform(how)
+      connection = ActiveRecord::Base.lease_connection
+      case how
+      when "open" then connection.execute("BEGIN")
+      when "aborted" then connection.execute("BEGIN; SELECT 1 / 0")
+      when "active_record" then connection.begin_transaction
+      end
+    ensure
+      ActiveRecord::Base.connection_pool.release_connection unless how == "active_record"
+    end
+  end
+
+  class DeferredJob < ApplicationJob
+    self.enqueue_after_transaction_commit = true
+    def perform = Event.create!(name: "deferred")
+  end
+
+  class SecretJob < ApplicationJob
+    self.log_arguments = false
+    def perform(secret) = Event.create!(name: secret.inspect)
+  end
+
+  class TransactionalJob < ApplicationJob
+    include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+    cattr_accessor :hook
+
+    def perform(items)
+      step(:items, start: 0) do |step|
+        (step.cursor...items).each do |item|
+          Event.transaction do
+            Event.create!(name: item.to_s)
+            step.advance!
+            hook&.call(item)
+          end
+        end
+      end
+    end
+  end
+
+  teardown do
+    TransactionalJob.hook = nil
+    SteamQueue.keep_batches_for = 1.day
+  end
+
+  def register = ProcessRecord.register(SecureRandom.uuid)
+
+  def die(process_id) = ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '1 hour'")
+
+  test "a job that could never be admitted is rejected when it's enqueued" do
+    assert_raises(ActiveRecord::ValueTooLong) { LimitedJob.perform_later(SecureRandom.alphanumeric(5000)) }
+    assert_raises(ActiveRecord::ValueTooLong) { RecordJob.set(queue: "q" * 5000, wait: 1.hour).perform_later("a") }
+    LimitedJob.perform_later("é" * 500)
+    drain
+    assert_equal 1, Event.count
+  end
+
+  test "claims jobs even if admitting others fails" do
+    SteamQueue::Functions.ensure!
+    Job.with_connection { |c| c.execute("ALTER FUNCTION steam_queue_admit RENAME TO steam_queue_admit_gone") }
+    RecordJob.perform_later("a")
+    stub(SteamQueue::Functions, :ensure!, -> { }) { with_worker { wait_until { Event.any? } } }
+  ensure
+    Job.with_connection { |c| c.execute("ALTER FUNCTION steam_queue_admit_gone RENAME TO steam_queue_admit") }
+  end
+
+  test "null bytes in arguments that aren't recorded" do
+    SecretJob.perform_later("a\0b")
+    drain
+    assert_equal [ '"a\u0000b"' ], Event.names
+
+    SecretJob.perform_later("a\0b")
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    ProcessRecord.release(process_id, crashed: true, max_crashes: 3)
+    assert_equal %w[ ready ], states
+    assert_not SteamQueue::ExecutionRecord.last.payload.key?("arguments")
+  end
+
+  [ nil, :symbol, { a: 1 }, :raise ].each do |text|
+    test "a job whose error has #{text.inspect} as its message fails" do
+      OddError.text = text
+      OddErrorJob.perform_later
+      with_worker(heartbeat_interval: 0.1) { wait_until(3) { Job.failed.any? } }
+      assert_match(/OddError/, Job.sole.error)
+    end
+  end
+
+  test "a job that kills its thread fails, and the thread is replaced" do
+    2.times { KillerJob.perform_later }
+    RecordJob.perform_later("a")
+    with_worker(threads: 1, heartbeat_interval: 0.1) { wait_until(5) { Event.any? && Job.running.none? } }
+    assert_equal %w[ failed failed ], states
+    assert_match(/thread/, Job.first.error)
+  end
+
+  test "a worker whose reactor was killed stops, and counts it as a crash" do
+    KillerJob.perform_later
+    worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02, heartbeat_interval: 0.1)
+    assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+    assert_includes [ [ "ready", 1 ], [ "failed", 0 ] ], Job.pick(:state, :crashes)
+    assert_equal 0, ProcessRecord.count
+  end
+
+  %w[ open aborted active_record ].each do |how|
+    test "a job that leaves a transaction #{how} doesn't affect the others" do
+      LeakyJob.perform_later(how)
+      with_worker(threads: 1, heartbeat_interval: 0.2) do
+        wait_until(5) { Job.where(state: [ :ready, :running ]).none? }
+        5.times { |i| RecordJob.perform_later(i.to_s) }
+        LimitedJob.perform_later("limited")
+        RecordJob.set(wait: 0.1).perform_later("scheduled")
+        wait_until(5) { Event.count == 7 }
+        wait_until(5) { Job.where.not(state: :failed).none? }
+      end
+      # Seen from another connection, so it's committed
+      assert_equal (0...5).map(&:to_s) + %w[ limited scheduled ], Event.names.sort
+      assert_equal %w[ failed ], states
+    end
+  end
+
+  test "a connection lost in the commit doesn't skip an item of a continuation" do
+    lost = [ 2 ]
+    TransactionalJob.hook = lambda do |item|
+      if lost.delete(item)
+        connection = ActiveRecord::Base.connection_pool.active_connection?
+        IO.for_fd(connection.raw_connection.socket, autoclose: false).then { |io| BasicSocket.for_fd(io.fileno).tap { |s| s.autoclose = false }.shutdown }
+      end
+    end
+    TransactionalJob.perform_later(5)
+    drain
+    assert_equal (0...5).map(&:to_s), Event.names
+  end
+
+  test "a job left locked by its dead worker doesn't hold back its other jobs" do
+    3.times { |i| RecordJob.perform_later(i.to_s) }
+    process_id = register
+    Job.claim(process_id, [ "*" ], 3)
+    die(process_id)
+
+    locked, unlock = Thread::Queue.new, Thread::Queue.new
+    transaction = Thread.new { Job.transaction { Job.lock.find(1); locked << true; unlock.pop } }
+    locked.pop
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30, max_crashes: 2) do
+      wait_until(5) { Event.count == 2 }
+      unlock << true
+      wait_until(5) { Event.count == 3 }
+    end
+    assert_equal 0, ProcessRecord.count
+  ensure
+    unlock << true
+    transaction.join
+  end
+
+  test "a job whose worker died fails instead of running again, and gives its slot" do
+    2.times { LimitedJob.perform_later("a") }
+    Job.admit(10)
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    die(process_id)
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30) { wait_until(5) { Event.any? && Job.running.none? } }
+
+    assert_equal 1, Event.count
+    assert_equal [ "failed", "SteamQueue: the worker died while running this job" ], Job.pick(:state, :error)
+    Job.sole.retry!
+    drain
+    assert_equal 2, Event.count
+  end
+
+  test "a worker given up for dead can still finish its job, without giving its slot twice" do
+    3.times { LimitedJob.perform_later("a") }
+    Job.admit(10)
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    ProcessRecord.release(process_id, crashed: true)
+    assert_equal %w[ failed ready blocked ], states
+    assert Job.finish(1, process_id)
+    assert_equal %w[ ready blocked ], states
+    assert_equal %w[ crashed succeeded ], SteamQueue::ExecutionRecord.order(:id).pluck(:outcome)
+  end
+
+  test "once it's retried, the worker given up for dead can't finish it" do
+    RecordJob.perform_later("a")
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    ProcessRecord.release(process_id, crashed: true)
+    Job.sole.retry!
+    assert_nil Job.finish(1, process_id)
+    assert_equal %w[ ready ], states
+  end
+
+  test "a worker that was given up for dead can't claim more, even if a job is still locked" do
+    2.times { |i| RecordJob.perform_later(i.to_s) }
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    Job.transaction do
+      Job.lock.find(1)
+      Thread.new { ProcessRecord.release(process_id, crashed: true, max_crashes: 3) }.join
+    end
+    assert_not ProcessRecord.heartbeat(process_id)
+    assert_empty Job.claim(process_id, [ "*" ], 5)
+  end
+
+  test "jobs of a process that no longer exists are released" do
+    RecordJob.perform_later("a")
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    ProcessRecord.delete_all
+    with_worker(heartbeat_interval: 0.1, max_crashes: 2) { wait_until(5) { Event.any? } }
+  end
+
+  test "dead workers' jobs are recovered even if other maintenance fails" do
+    RecordJob.perform_later("a")
+    process_id = register
+    Job.claim(process_id, [ "*" ], 1)
+    die(process_id)
+    stub(SteamQueue::Batch, :sweep, -> { raise "broken" }) do
+      with_worker(heartbeat_interval: 0.1, max_crashes: 2) { wait_until(5) { Event.any? } }
+    end
+  end
+
+  test "batches can be kept forever" do
+    SteamQueue.keep_batches_for = nil
+    batch = SteamQueue::Batch.enqueue { RecordJob.perform_later("a") }
+    drain
+    batch.update!(finished_at: 1.year.ago)
+    SteamQueue::Batch.sweep
+    assert SteamQueue::Batch.exists?(batch.id)
+  end
+
+  test "a worker that missed its own heartbeats doesn't judge the others" do
+    RecordJob.perform_later("a")
+    other = register
+    Job.claim(other, [ "*" ], 1)
+    worker = SteamQueue::Worker.new(heartbeat_interval: 0.3, alive_threshold: 1, polling_interval: 0.02)
+    down, back_at = false, 0
+    heartbeat = ProcessRecord.method(:heartbeat).to_proc
+    stub(ProcessRecord, :heartbeat, ->(id) { down ? raise(ActiveRecord::ConnectionFailed, "down") : heartbeat.call(id).tap { back_at ||= Time.now.to_f + 0.1 } }) do
+      thread = Thread.new { worker.run }
+      other_thread = Thread.new { loop { heartbeat.call(other) if back_at && Time.now.to_f > back_at; sleep 0.02 } }
+      sleep 0.5
+      # The other one comes back a bit after this one
+      down, back_at = true, nil
+      sleep 1.5
+      down = false
+      sleep 1
+      assert_equal [ [ "running", other, 0 ] ], Job.pluck(:state, :process_id, :crashes)
+    ensure
+      other_thread.kill
+      worker.stop
+      thread.join
+    end
+  end
+
+  test "a query that was slow once doesn't put off the next ones for long" do
+    worker = SteamQueue::Worker.new
+    times = [ 0, 1000 ]
+    stub(worker, :now, -> { times.shift || 1000 }) do
+      again = nil
+      worker.send(:backing_off, ->(at) { again = at }) { }
+      assert_includes 1001..1010, again
+    end
+  end
+
+  test "a recurring run isn't lost if its job waits for commits" do
+    task = SteamQueue::Recurring.new("task" => { "class" => "LostJobsTest::DeferredJob", "schedule" => "every hour" })
+    task.sync
+    Record.update_all("next_run_at = now() - interval '1 minute'")
+    stub(Job, :insert_all!, ->(*, **) { raise ActiveRecord::ConnectionFailed, "down" }) { task.enqueue_due }
+    assert_operator Record.first.next_run_at, :<, Time.now
+    task.enqueue_due
+    assert_equal 1, Job.count
+  end
+
+  test "a worker with the old schedule doesn't overwrite the new one" do
+    old, new = [ "0 3 1 * *", "every minute" ].map { |schedule| SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "args" => "a", "schedule" => schedule }) }
+    old.sync
+    new.sync
+    Record.update_all("next_run_at = now() - interval '1 minute'")
+    old.enqueue_due
+    assert_equal "every minute", Record.first.schedule
+    new.enqueue_due
+    assert_equal 1, Job.count
+  end
+
+  test "changing the schedule doesn't lose a run that was due" do
+    SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "args" => "a", "schedule" => "every hour" }).sync
+    Record.update_all("next_run_at = now() - interval '1 minute'")
+    SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "args" => "a", "schedule" => "every day at 3am" }).sync
+    assert_equal 1, Job.count
+    assert_operator Record.first.next_run_at, :>, Time.now
+  end
+
+  test "a blocked job whose priority is raised gets the next slot" do
+    3.times { LimitedJob.perform_later("a") }
+    Job.admit(10)
+    Job.find(3).update!(priority: -10)
+    process_id = register
+    Job.finish(Job.claim(process_id, [ "*" ], 5).sole.first, process_id)
+    assert_equal({ 2 => "blocked", 3 => "ready" }, Job.pluck(:id, :state).to_h)
+  end
+
+  test "the worker keeps its heartbeats when its jobs use up the connections" do
+    worker = SteamQueue::Worker.new(fibers: 60, polling_interval: 0.02, heartbeat_interval: 0.2, alive_threshold: 1)
+    60.times { SlowQueryJob.perform_later }
+    thread = Thread.new { worker.run }
+    wait_until { Job.running.any? }
+    late = 0
+    15.times do
+      sleep 0.2
+      late = [ late, Job.with_connection { |c| c.select_value("SELECT coalesce(max(extract(epoch FROM clock_timestamp() - last_heartbeat_at)), 9) FROM steam_queue_processes") }.to_f ].max
+    end
+    assert_operator late, :<, 0.8
+  ensure
+    worker.stop
+    thread.join
+  end
+
+  class SlowQueryJob < ApplicationJob
+    def perform = 4.times { ActiveRecord::Base.with_connection { |connection| connection.execute("SELECT pg_sleep(0.3)") } }
+  end
+
+  test "an empty batch inside another one doesn't count as one of its jobs" do
+    batch = SteamQueue::Batch.enqueue do
+      RecordJob.perform_later("a")
+      SteamQueue::Batch.enqueue(on_finish: RecordJob.new("empty")) { }
+    end
+    assert_equal 1, batch.total_jobs
+  end
+end

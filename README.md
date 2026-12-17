@@ -44,7 +44,7 @@ production:
       fibers: 100
 ```
 
-With more than one process, a supervisor forks them, replaces the ones that die and returns their jobs to the queue right away. Workers accept `queues`, `threads` or `fibers`, `processes`, `polling_interval`, `shutdown_timeout`, `heartbeat_interval`, `alive_threshold` and `max_crashes`.
+With more than one process, a supervisor forks them, replaces the ones that die and marks their jobs as [failed](#failures) right away. Workers accept `queues`, `threads` or `fibers`, `processes`, `polling_interval`, `shutdown_timeout`, `heartbeat_interval`, `alive_threshold` and `max_crashes`.
 
 ### Latency
 
@@ -60,7 +60,7 @@ The notification is sent after the commit, as an extra query, because `NOTIFY` i
 
 ### Stopping
 
-`TERM` and `INT` wait for running jobs up to `--shutdown-timeout` (25 s) and then return them to the queue. See `steam_queue --help`.
+`TERM` and `INT` wait for running jobs up to `--shutdown-timeout` (25 s). The ones that are still running are killed and marked as [failed](#failures). See `steam_queue --help`.
 
 ## Transactions
 
@@ -126,9 +126,9 @@ Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless
 
 ## Continuations
 
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so they resume from there if the worker dies.
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends and every 5 s, so if the worker dies they can be [retried](#failures) from there.
 
-Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed:
+Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed and the job is retried:
 
 ```ruby
 step :rows do |step|
@@ -161,12 +161,14 @@ The next run is stored in the database and advances in the transaction that enqu
 
 ## Failures
 
-Jobs run **at least once**, so they must be idempotent.
+A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.
 
-- A job that raises, after its `retry_on`, stays in `SteamQueue::Job.failed` with its error. `job.retry!` enqueues it again.
-- If a worker dies, its jobs keep their slot and run again right away if it had a supervisor, or after 60 s without a heartbeat. A job that kills 3 workers is marked as failed.
+- A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again.
+- If a worker dies, or has to kill a job to stop, the job fails: it may have run in part. With a supervisor that's right away, and without it after 60 s without a heartbeat.
+- If all the jobs of a worker are idempotent, `max_crashes: 3` runs them again instead, until they kill 3 workers.
+- A job that leaves a transaction open fails, as its changes are rolled back.
+- [Continuations](#continuations) are interrupted when the worker stops, and resumed by another one. If their worker dies they fail too, and `retry!` resumes them from their last saved progress.
 - Every execution is [recorded](#history), with its error.
-- A job that advances its continuation starts again from zero crashes.
 
 ## History
 
@@ -193,6 +195,18 @@ Workers delete the records after a day. To change it, or to record nothing:
 SteamQueue.keep_executions_for = 7.days # or nil
 ```
 
+Leave out the arguments of a job if they are sensitive or too large. Rails leaves them out of the logs too:
+
+```ruby
+class ChargeJob < ApplicationJob
+  self.log_arguments = false
+end
+
+SteamQueue.record_arguments = false # in all the jobs
+```
+
+It applies to the jobs enqueued from then on. Their arguments are still in `steam_queue_jobs` until they finish, also while they are failed, and errors may mention them.
+
 ## Long transactions
 
 PostgreSQL can't clean up finished jobs while a transaction that started before is open, such as a report or a `pg_dump`. The queue remembers where to start reading to skip most of them, so it slows down little: with a million jobs waiting and 100 busy keys, about 20 % after 3 minutes.
@@ -211,7 +225,7 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 ```sh
 createdb steam_queue_test
 bundle exec rake test             # DATABASE_URL to use another database, which is wiped
-STRESS=1000 bundle exec rake test # heavier stress test
+TIMES=5 bundle exec rake stress   # heavier stress test, showing its progress
 ```
 
 `benchmark/run.rb` compares it with Solid Queue and GoodJob, and `benchmark/backlog.rb` measures a queue with millions of jobs waiting.

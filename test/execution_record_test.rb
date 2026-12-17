@@ -53,7 +53,15 @@ class ExecutionRecordTest < SteamQueue::TestCase
     end
   end
 
-  teardown { SteamQueue.keep_executions_for = 1.day }
+  class SecretJob < ApplicationJob
+    self.log_arguments = false
+    def perform(secret) = Event.create!(name: secret)
+  end
+
+  teardown do
+    SteamQueue.keep_executions_for = 1.day
+    SteamQueue.record_arguments = true
+  end
 
   def outcomes = ExecutionRecord.order(:id).pluck(:outcome)
 
@@ -147,6 +155,38 @@ class ExecutionRecordTest < SteamQueue::TestCase
     Job.claim(process_id, [ "*" ], 1)
     SteamQueue::ProcessRecord.release(process_id)
     assert_equal %w[ interrupted ], outcomes
+    assert Job.sole.failed?
+  end
+
+  test "leaves out the arguments of the jobs that don't log them" do
+    SecretJob.perform_later("s3cr3t")
+    RecordJob.perform_later("a")
+    drain
+
+    secret = ExecutionRecord.find_by!(job_id: 1)
+    assert_equal [ SecretJob.name, 1, "succeeded" ], [ secret.job_class, secret.attempt, secret.outcome ]
+    assert_not secret.payload.key?("arguments")
+    assert_equal [ "a" ], ExecutionRecord.find_by!(job_id: 2).payload["arguments"]
+  end
+
+  test "leaves out the arguments also if the worker dies" do
+    SecretJob.perform_later("s3cr3t")
+    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+    Job.claim(process_id, [ "*" ], 1)
+    SteamQueue::ProcessRecord.release(process_id, crashed: true, max_crashes: 3)
+    assert_not ExecutionRecord.sole.payload.key?("arguments")
+
+    drain
+    assert_equal [ "s3cr3t" ], Event.names
+  end
+
+  test "can leave out the arguments of all the jobs" do
+    SteamQueue.record_arguments = false
+    FlakyJob.perform_later
+    RecordJob.perform_later("a")
+    drain
+    assert_equal 4, ExecutionRecord.count
+    assert ExecutionRecord.all.none? { |execution| execution.payload.key?("arguments") }
   end
 
   test "can be turned off" do

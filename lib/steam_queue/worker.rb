@@ -10,14 +10,18 @@ module SteamQueue
     # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
     # They wait for this many times what they took the last time, so they never take most of the time.
     BACKOFF = 10
+    # A single slow query, e.g. because the database stalled, must not put them off for minutes
+    MAX_BACKOFF = 10
     # Other workers may have claimed them
     MAX_GRANTED = 20
+
+    class ThreadKilled < StandardError; end
 
     attr_reader :process_id, :shutdown_timeout
     attr_writer :supervisor_pid
 
     def initialize(queues: "*", threads: nil, fibers: nil, polling_interval: 0.1, shutdown_timeout: 25,
-                   heartbeat_interval: 10, alive_threshold: 60, max_crashes: 3, recurring: {})
+                   heartbeat_interval: 10, alive_threshold: 60, max_crashes: 1, recurring: {})
       raise ArgumentError, "Choose either threads or fibers" if threads && fibers
       raise ArgumentError, "alive_threshold must be greater than heartbeat_interval" unless alive_threshold > heartbeat_interval
 
@@ -43,15 +47,9 @@ module SteamQueue
     # Blocks until #stop is called, from a signal handler or another thread
     def run
       Functions.ensure!
-      @recurring.sync
-      @pool.start
-      SteamQueue.stopping = false
-      register
-      listen if SteamQueue.listen_notify
-
-      tick until @stopping || orphaned?
-    ensure
-      shutdown if @process_id
+      OpenTransactions.watch
+      # With a connection of its own, so that its heartbeats don't have to wait for the jobs to give theirs back
+      ActiveRecord::Base.connection_pool.with_connection { work }
     end
 
     def stop
@@ -72,6 +70,19 @@ module SteamQueue
     end
 
     private
+      def work
+        @recurring.sync
+        @pool.start
+        SteamQueue.stopping = false
+        register
+        listen if SteamQueue.listen_notify
+
+        tick until @stopping || orphaned? || died = @pool.dead?
+        raise Pool::Died, "A job killed the thread that runs them" if died
+      ensure
+        shutdown(crashed: died) if @process_id
+      end
+
       def listen
         @listener = Listener.new(@queues) { @wake << true }
         @listener.start
@@ -81,16 +92,26 @@ module SteamQueue
         @supervisor_pid && ::Process.ppid != @supervisor_pid
       end
 
+      # If something fails the rest goes on: what can't be admitted must not stop what can be claimed
       def tick
-        maintain if now >= @next_heartbeat
-        enqueue_recurring if now >= @next_recurring
-        settle_batches if now >= @next_settle
-        admitted = admit
-        claim
-        wait(idle_time(admitted)) unless admitted == BATCH_SIZE
+        @failed = false
+        attempt { maintain } if now >= @next_heartbeat
+        attempt { enqueue_recurring } if now >= @next_recurring
+        attempt { settle_batches } if now >= @next_settle
+        admitted = attempt { admit }
+        attempt { claim }
+
+        if @failed then wait(1)
+        elsif admitted != BATCH_SIZE then wait(idle_time(admitted))
+        end
+      end
+
+      def attempt
+        yield
       rescue => error
+        @failed = true
         SteamQueue.report(error)
-        wait(1)
+        nil
       end
 
       def idle_time(admitted)
@@ -104,8 +125,7 @@ module SteamQueue
       def admit
         return if now < @next_admission
 
-        admitted, @next_admission = backing_off { Job.admit(BATCH_SIZE) }
-        admitted
+        backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
       end
 
       # Continues after the last job it claimed, and starts over from time to time in case there are new ones before it.
@@ -117,7 +137,7 @@ module SteamQueue
         @granted_ids << @granted.pop until @granted.empty?
         if now >= @next_full_claim
           @granted_ids.clear
-          jobs, @next_full_claim = backing_off { Job.claim(@process_id, @queues, capacity) }
+          jobs = backing_off(->(time) { @next_full_claim = time }) { Job.claim(@process_id, @queues, capacity) }
           @last_claimed = nil if jobs.any?
         elsif @last_claimed
           jobs = SteamQueue.silence { Job.claim(@process_id, @queues, capacity, after: @last_claimed, granted: @granted_ids) }
@@ -138,24 +158,38 @@ module SteamQueue
       end
 
       def perform(id, process_id, payload, batch_id, batch_callback)
+        outcome, error = :failed, ThreadKilled.new("The job killed the thread that ran it")
         outcome, error = execute { Execution.new(id, process_id, payload, batch_id, batch_callback) }
-        finish(id, process_id, outcome, error && describe(error))
-        @unsettled_batches[batch_id] = true if batch_id && !batch_callback
       ensure
-        @running.delete([ process_id, id ])
+        begin
+          finish(id, process_id, outcome, error && describe(error))
+          @unsettled_batches[batch_id] = true if batch_id && !batch_callback
+        ensure
+          @running.delete([ process_id, id ])
+        end
       end
 
       def execute
-        execution = yield
-        execution.perform
-        [ execution.outcome, execution.error ]
-      rescue Exception => error
-        [ :failed, error ]
+        begin
+          execution = yield
+          execution.perform
+          outcome, error = execution.outcome, execution.error
+        rescue Exception => error
+          outcome = :failed
+        end
+
+        left_open = OpenTransactions.discard || execution&.left_open
+        left_open && outcome != :failed ? [ :failed, OpenTransactions::LeftOpen.new ] : [ outcome, error ]
       end
 
       # PostgreSQL rejects invalid UTF-8 and null bytes
       def describe(error)
-        [ "#{error.class}: ".b, error.message.b, "\n".b, Array(error.backtrace).join("\n").b ].join.force_encoding("UTF-8").scrub.delete("\0")
+        message = begin
+          error.message.to_s
+        rescue => failure
+          "its message can't be read: #{failure.class}"
+        end
+        [ "#{error.class}: ".b, message.b, "\n".b, Array(error.backtrace).join("\n").b ].join.force_encoding("UTF-8").scrub.delete("\0")
       end
 
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
@@ -175,26 +209,28 @@ module SteamQueue
       end
 
       def maintain
-        @next_heartbeat = now + @heartbeat_interval
+        # If it was late, e.g. because the database was down, the others may be too. They're given until the next one.
+        late = now - @last_heartbeat > (@heartbeat_interval + @alive_threshold) / 2.0
+        @next_heartbeat = now + [ @heartbeat_interval, 1 ].min
+        alive = ProcessRecord.heartbeat(@process_id)
+        schedule_heartbeat
 
-        if ProcessRecord.heartbeat(@process_id)
-          release_lost_claims
-        else
-          # Pruned while alive. Its running jobs were given to others, so they'll finish as no-ops.
-          register
-        end
-
+        # If not, it was pruned while alive, and its running jobs aren't its own anymore
+        alive ? attempt { release_lost_claims } : register
+        attempt { reap } unless late
         SteamQueue.silence do
-          Batch.sweep
-          ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) if SteamQueue.keep_executions_for
+          attempt { Batch.sweep }
+          attempt { ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) if SteamQueue.keep_executions_for }
         end
-        reap
+      end
+
+      def schedule_heartbeat
+        @last_heartbeat = now
+        @next_heartbeat = now + @heartbeat_interval
       end
 
       def reap
         nil while ProcessRecord.reap(@alive_threshold, @max_crashes)
-      rescue ActiveRecord::LockWaitTimeout => error
-        SteamQueue.report(error)
       end
 
       # In the main loop, so that the jobs that finish at about the same time share one query.
@@ -205,15 +241,15 @@ module SteamQueue
 
         @next_settle = now + SETTLE_INTERVAL
         ids.each { |id| @unsettled_batches.delete(id) }
-        skipped, next_settle = backing_off { Batch.settle(ids) }
-        @next_settle = [ @next_settle, next_settle ].max
+        skipped = backing_off(->(time) { @next_settle = [ @next_settle, time ].max }) { Batch.settle(ids) }
         skipped.each { |id| @unsettled_batches[id] = true }
       end
 
       # Claims that committed but whose response never arrived, e.g. because the connection dropped
       def release_lost_claims
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
-        Job.running.where(process_id: @process_id).where.not(id: running_ids).update_all(state: :ready, process_id: nil)
+        lost = Job.running.where(process_id: @process_id).where.not(id: running_ids).lock("FOR UPDATE SKIP LOCKED")
+        Job.where(id: lost.select(:id)).update_all(state: :ready, process_id: nil)
       end
 
       def enqueue_recurring
@@ -223,19 +259,19 @@ module SteamQueue
 
       def register
         @process_id = ProcessRecord.register(@instance_id)
-        @next_heartbeat = now + @heartbeat_interval
+        schedule_heartbeat
       end
 
-      def shutdown
+      def shutdown(crashed: false)
         SteamQueue.stopping = true
         @listener&.stop
         @pool.close
-        return if drained? && release
+        return if drained? && release(crashed:)
 
         # Jobs must be dead before they're released, or they'd run twice at the same time
         @abandoned = true
         @pool.kill
-        release if @pool.wait(5)
+        release(crashed:) if @pool.wait(5)
       end
 
       def drained?
@@ -252,14 +288,14 @@ module SteamQueue
         end
       end
 
-      def release
+      def release(crashed:)
         begin
           settle_batches
         rescue => error
           SteamQueue.report(error)
         end
 
-        ProcessRecord.release(@process_id)
+        ProcessRecord.release(@process_id, crashed: !!crashed, max_crashes: @max_crashes)
         true
       end
 
@@ -268,11 +304,12 @@ module SteamQueue
         @wake.clear
       end
 
-      # Returns the result and when to do it again
-      def backing_off
+      # Gives the time to do it again to the first argument, even if it fails
+      def backing_off(schedule)
         started = now
-        result = SteamQueue.silence { yield }
-        [ result, now + (now - started) * BACKOFF ]
+        SteamQueue.silence { yield }
+      ensure
+        schedule.call(now + ((now - started) * BACKOFF).clamp(0, MAX_BACKOFF))
       end
 
       def now

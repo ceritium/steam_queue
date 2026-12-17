@@ -16,6 +16,7 @@ module SteamQueue
   autoload :ProcessRecord, "steam_queue/process_record"
   autoload :Listener, "steam_queue/listener"
   autoload :Notifier, "steam_queue/notifier"
+  autoload :OpenTransactions, "steam_queue/open_transactions"
   autoload :Pool, "steam_queue/pool"
   autoload :ThreadPool, "steam_queue/thread_pool"
   autoload :FiberPool, "steam_queue/fiber_pool"
@@ -34,7 +35,10 @@ module SteamQueue
     # How long the record of each execution is kept, in SteamQueue::ExecutionRecord. Nil doesn't record them.
     attr_accessor :keep_executions_for
 
-    # How long finished batches are kept, unless they still have jobs
+    # Whether that record includes the arguments of the jobs enqueued from now on, unless their class has log_arguments = false
+    attr_accessor :record_arguments
+
+    # How long finished batches are kept, unless they still have jobs. Nil keeps them forever.
     attr_accessor :keep_batches_for
 
     # Overrides the limit its jobs give to a key; 0 pauses it and nil removes the override.
@@ -55,9 +59,13 @@ module SteamQueue
     def report(error)
       ActiveJob::Base.logger&.error { "[SteamQueue] #{error.class}: #{error.message}" }
       ActiveSupport.error_reporter&.report(error, handled: true, source: "steam_queue")
+    rescue => failure
+      # Neither a logger nor an error with a broken message can stop a worker
+      warn "[SteamQueue] #{failure.class} reporting #{error.class}"
     end
   end
 
   self.keep_executions_for = 1.day
+  self.record_arguments = true
   self.keep_batches_for = 1.day
 end

@@ -56,6 +56,10 @@ class StressTest < SteamQueue::TestCase
     stress fibers: 5
   end
 
+  test "without repeating any job" do
+    stress threads: 5, max_crashes: 1
+  end
+
   test "detects slots granted over the limit" do
     execute SteamQueue::Functions::SQL[/CREATE OR REPLACE FUNCTION steam_queue_fill.*?\$\$;/m]
       .tap { |sql| sql.sub!("coalesce(this.limit_override, this.job_limit) - held", '\0 + 1') || flunk }
@@ -65,7 +69,8 @@ class StressTest < SteamQueue::TestCase
   end
 
   private
-    def stress(**pool)
+    def stress(max_crashes: 1000, **pool)
+      pool[:max_crashes] = max_crashes
       4.times { start_worker(**pool) }
       deaths = []
       producers = Array.new(PRODUCERS) { Thread.new { produce } }
@@ -80,22 +85,47 @@ class StressTest < SteamQueue::TestCase
       end
 
       while producers.any?(&:alive?) || killer.alive?
+        show_progress(deaths.size)
         SteamQueue.set_limit("StressTest::StressJob/#{rand(KEYS)}", [ nil, 0, 1, 2, 4 ].sample)
         sleep 0.01
       end
       (producers + [ killer ]).each(&:join)
       KEYS.times { |key| SteamQueue.set_limit("StressTest::StressJob/#{key}", nil) }
-      wait_until(60) { Job.where.not(state: :failed).none? }
+      wait_until(60) do
+        show_progress(deaths.size)
+        Job.where.not(state: :failed).none?
+      end
 
       deaths.each { |pid, at| Run.where(pid: pid).update_all([ "ended_at = least(ended_at, ?::timestamptz)", at ]) }
-      assert_equal PRODUCERS * TRANSACTIONS * 3, Run.distinct.count(:job_id)
-      assert_equal 0, Job.count
+      jobs = PRODUCERS * TRANSACTIONS * 3
+      failed = Job.failed.ids
       executions = SteamQueue::ExecutionRecord.group(:job_id, :outcome).count
-      assert_equal [ 1 ] * (PRODUCERS * TRANSACTIONS * 3), executions.select { |(_, outcome), _| outcome == "succeeded" }.values
+      succeeded = executions.select { |(_, outcome), _| outcome == "succeeded" }
+      assert_equal [ 1 ] * (jobs - failed.size), succeeded.values
+      assert_equal failed.size, Job.count
+      if max_crashes == 1
+        assert_empty Run.group(:job_id).having("count(*) > 1").count
+        assert_empty failed & succeeded.keys.map(&:first)
+      else
+        assert_empty failed
+        assert_equal jobs, Run.distinct.count(:job_id)
+      end
       recorded = executions.each_with_object(Hash.new(0)) { |((id, _), count), total| total[id] += count }
       assert_empty Run.group(:job_id).count.select { |id, runs| runs > recorded[id] }
       assert_empty File.read(@errors.path)
-      assert_equal 0, starts_over_limit
+      over_limit = starts_over_limit
+      assert_empty over_limit, "Jobs running at the same time over their limit:\n#{over_limit.map(&:inspect).join("\n")}"
+    end
+
+    # Only in the heavier test, which takes a while
+    def show_progress(deaths)
+      return unless ENV["STRESS"] && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= @next_progress.to_i
+
+      @next_progress = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+      @enqueued = [ Job.maximum(:id), @enqueued ].compact.max.to_i
+      pending = Job.where.not(state: :failed).count
+      $stderr.puts "#{Time.now.strftime("%T")} #{name.delete_prefix("test_").tr("_", " ")}: #{@enqueued - pending} of " \
+        "#{PRODUCERS * TRANSACTIONS * 3} jobs done, #{deaths} of #{KILLS} workers killed"
     end
 
     def produce
@@ -112,7 +142,7 @@ class StressTest < SteamQueue::TestCase
     def start_worker(**pool)
       @workers << fork do
         ActiveJob::Base.logger = Logger.new(@errors.path, level: :error)
-        SteamQueue::Worker.new(polling_interval: 0.02, heartbeat_interval: 0.2, alive_threshold: 2, max_crashes: 1000, **pool).run
+        SteamQueue::Worker.new(polling_interval: 0.02, heartbeat_interval: 0.2, alive_threshold: 2, **pool).run
       ensure
         exit!
       end
@@ -125,10 +155,12 @@ class StressTest < SteamQueue::TestCase
 
     # When a job starts, the last of the running ones to get its slot got it with the limit of that moment,
     # and all of them held theirs by then.
+    # If it's the same job twice, a worker was given up for dead while alive.
     def starts_over_limit
-      execute(<<~SQL).getvalue(0, 0).to_i
-        SELECT count(*) FROM (
-          SELECT r.id, r.key, count(*) AS running, max(g.at) AS granted_at
+      execute(<<~SQL).to_a
+        SELECT * FROM (
+          SELECT r.key, r.job_id, r.started_at, count(*) AS running, max(g.at) AS granted_at,
+            string_agg(format('job %s in %s, granted %s, ran %s to %s', o.job_id, o.pid, g.at, o.started_at, o.ended_at), '; ') AS jobs
           FROM stress_runs r
           JOIN stress_runs o ON o.key = r.key AND o.started_at <= r.started_at AND coalesce(o.ended_at, 'infinity') > r.started_at
           JOIN stress_grants g ON g.job_id = o.job_id

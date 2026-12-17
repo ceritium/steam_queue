@@ -58,3 +58,5 @@ end
 ActiveSupport.on_load(:active_job) { prepend SteamQueue::ActiveJobExtensions::Enqueuing }
 ActiveSupport.on_load(:active_job_continuable) { prepend SteamQueue::ActiveJobExtensions::Continuable }
 ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
+# Rails prepends this one later, and it would put off the jobs before they're checked
+ActiveJob::EnqueueAfterTransactionCommit::ActiveJobMethods.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing

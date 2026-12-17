@@ -44,8 +44,19 @@ BEGIN
   RETURN coalesce(granted.oldest, 0);
 END $$;
 
+-- Gives the slot of a job that ended to the next one. Returns its id, or 0.
+CREATE OR REPLACE FUNCTION steam_queue_hand_over(k text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE counting boolean;
+BEGIN
+  IF k IS NULL THEN RETURN 0; END IF;
+
+  SELECT recount OR random() < 1.0 / 64 INTO counting FROM steam_queue_keys WHERE key = k FOR UPDATE;
+  RETURN steam_queue_fill(k, counting);
+END $$;
+
 -- Moves due scheduled jobs and arriving jobs on, and returns how many.
-CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql AS $$
+-- With a timeout, because it runs in the worker's main loop, and someone can hold the lock on a key for long.
+CREATE OR REPLACE FUNCTION steam_queue_admit(batch_size int) RETURNS int LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
 DECLARE ids bigint[]; ks text[]; due int;
 BEGIN
   -- With two admitters, SKIP LOCKED can lock a row the other one already moved, and deadlock on the key.
@@ -92,7 +103,7 @@ CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_p
 #variable_conflict use_column
 DECLARE ids bigint[];
 BEGIN
-  PERFORM FROM steam_queue_processes WHERE id = p FOR KEY SHARE;
+  PERFORM FROM steam_queue_processes WHERE id = p AND last_heartbeat_at > '-infinity' FOR KEY SHARE;
   IF NOT FOUND THEN RETURN; END IF;
 
   IF qs = '{*}' THEN
@@ -123,41 +134,56 @@ BEGIN
 END $$;
 
 -- Returns NULL if the job no longer belongs to the process, and if not the job that got its slot, or 0.
+-- The process can still finish a job that failed because it was given up for dead: it knows how the job really ended.
 -- "state + 0" rules out the partial indexes: the planner can take them for empty and prefer them to the primary key,
 -- and then read every job claimed since the last vacuum.
 CREATE OR REPLACE FUNCTION steam_queue_finish(j bigint, p bigint, outcome int, err text, keep boolean) RETURNS bigint LANGUAGE plpgsql AS $$
-DECLARE job record; counting boolean;
+DECLARE job record;
 BEGIN
   IF outcome = 1 THEN
-    UPDATE steam_queue_jobs SET state = 4, process_id = NULL, error = err WHERE id = j AND process_id = p AND state + 0 = 3 RETURNING * INTO job;
+    SELECT * INTO job FROM steam_queue_jobs WHERE id = j AND process_id = p AND state + 0 IN (3, 4) FOR UPDATE;
+    UPDATE steam_queue_jobs SET state = 4, process_id = NULL, error = err WHERE id = job.id;
   ELSE
-    DELETE FROM steam_queue_jobs WHERE id = j AND process_id = p AND state + 0 = 3 RETURNING * INTO job;
+    DELETE FROM steam_queue_jobs WHERE id = j AND process_id = p AND state + 0 IN (3, 4) RETURNING * INTO job;
   END IF;
   IF job.id IS NULL THEN RETURN NULL; END IF;
 
   IF keep THEN
     INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome, error)
-      VALUES (j, job.active_job_id, job.queue, job.priority, job.key, job.batch_id, p, job.payload, job.created_at, job.started_at, outcome, err);
+      VALUES (j, job.active_job_id, job.queue, job.priority, job.key, job.batch_id, p,
+        coalesce(job.recorded_payload, job.payload), job.created_at, job.started_at, outcome, err);
   END IF;
-  IF job.key IS NULL THEN RETURN 0; END IF;
-
-  SELECT recount OR random() < 1.0 / 64 INTO counting FROM steam_queue_keys WHERE key = job.key FOR UPDATE;
-  RETURN steam_queue_fill(job.key, counting);
+  -- If it had failed, it already gave its slot
+  RETURN CASE WHEN job.state = 3 THEN steam_queue_hand_over(job.key) ELSE 0 END;
 END $$;
 
--- Removes a process. Its jobs go back to ready keeping their slot, unless they crashed too many workers.
-CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, max_crashes int, keep boolean) RETURNS void LANGUAGE plpgsql AS $$
-DECLARE j bigint;
+-- Takes the jobs of a process that died, or that stopped without waiting for them. They may have run in part, so they
+-- fail, unless max_crashes allows to repeat them. Then they go back to ready keeping their slot.
+-- Returns whether it did anything. A host that disappears can leave a transaction open with one of the jobs locked.
+-- Those are left for another time, with the process marked as dead so that it can't claim more if it comes back.
+CREATE OR REPLACE FUNCTION steam_queue_release(p bigint, crashed boolean, max_crashes int, keep boolean) RETURNS boolean
+  LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
+DECLARE ids bigint[]; job record;
 BEGIN
-  DELETE FROM steam_queue_processes WHERE id = p;
-  UPDATE steam_queue_jobs SET crashes = crashes + 1 WHERE process_id = p AND state = 3 AND crashed;
+  -- Waits for its claims
+  PERFORM FROM steam_queue_processes WHERE id = p FOR UPDATE;
+  UPDATE steam_queue_processes SET last_heartbeat_at = '-infinity' WHERE id = p;
+
+  ids := ARRAY(SELECT id FROM steam_queue_jobs WHERE process_id = p AND state = 3 FOR UPDATE SKIP LOCKED);
   INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome)
-    SELECT id, active_job_id, queue, priority, key, batch_id, p, payload, created_at, started_at, CASE WHEN crashed THEN 4 ELSE 5 END
-    FROM steam_queue_jobs WHERE process_id = p AND state = 3 AND keep;
-  FOR j IN SELECT id FROM steam_queue_jobs WHERE process_id = p AND state = 3 AND crashed AND crashes >= max_crashes ORDER BY key LOOP
-    PERFORM steam_queue_finish(j, p, 1, 'SteamQueue: the worker died ' || max_crashes || ' times while running this job', false);
+    SELECT id, active_job_id, queue, priority, key, batch_id, p, coalesce(recorded_payload, payload), created_at, started_at, CASE WHEN crashed THEN 4 ELSE 5 END
+    FROM steam_queue_jobs WHERE id = ANY(ids) AND keep;
+
+  UPDATE steam_queue_jobs SET crashes = crashes + 1 WHERE id = ANY(ids) AND crashed;
+  FOR job IN SELECT id, key FROM steam_queue_jobs WHERE id = ANY(ids) AND (max_crashes = 1 OR crashed AND crashes >= max_crashes) ORDER BY key LOOP
+    UPDATE steam_queue_jobs SET state = 4, error = 'SteamQueue: the worker ' || CASE WHEN crashed THEN 'died' ELSE 'stopped' END ||
+      CASE WHEN max_crashes > 1 THEN ' ' || max_crashes || ' times' ELSE '' END || ' while running this job' WHERE id = job.id;
+    PERFORM steam_queue_hand_over(job.key);
   END LOOP;
-  UPDATE steam_queue_jobs SET state = 1, process_id = NULL WHERE process_id = p AND state = 3;
+  UPDATE steam_queue_jobs SET state = 1, process_id = NULL WHERE id = ANY(ids) AND state + 0 = 3;
+
+  DELETE FROM steam_queue_processes WHERE id = p AND NOT EXISTS (SELECT FROM steam_queue_jobs WHERE process_id = p AND state = 3);
+  RETURN FOUND OR ids <> '{}';
 END $$;
 
 -- Whether any job of a key has a slot, or is blocked
@@ -167,18 +193,18 @@ CREATE OR REPLACE FUNCTION steam_queue_in_use(k text) RETURNS TABLE(slots boolea
   FROM steam_queue_keys WHERE key = k
 $$;
 
--- Releases the jobs of one dead process, and deletes idle keys. Returns whether there was a dead process.
--- A host that disappears can leave a transaction open with one of its jobs locked: gives up, and at random tries another.
+-- Releases the jobs of one dead process and returns true. If there isn't any, deletes idle keys.
 CREATE OR REPLACE FUNCTION steam_queue_reap(alive_threshold float8, max_crashes int, keep boolean) RETURNS boolean LANGUAGE plpgsql SET lock_timeout = '1s' AS $$
 DECLARE p bigint; ks text[];
 BEGIN
+  -- At random, in case there's one whose jobs are locked
   SELECT id INTO p FROM steam_queue_processes
     WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => alive_threshold)
     ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED;
-  IF p IS NOT NULL THEN
-    PERFORM steam_queue_release(p, true, max_crashes, keep);
-    RETURN true;
+  IF p IS NULL THEN
+    SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;
   END IF;
+  IF p IS NOT NULL AND steam_queue_release(p, true, max_crashes, keep) THEN RETURN true; END IF;
 
   -- Checked again once locked: a job may have been admitted after the first snapshot.
   SELECT array_agg(key) INTO ks FROM (
@@ -199,3 +225,14 @@ BEGIN
     ON CONFLICT (key) DO UPDATE SET limit_override = n;
   PERFORM steam_queue_fill(k, true);
 END $$;
+
+-- For jobs whose priority is changed while they're blocked
+CREATE OR REPLACE FUNCTION steam_queue_reprioritize() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE steam_queue_keys SET blocked_from_priority = NEW.priority, blocked_from_id = NEW.id
+    WHERE key = NEW.key AND (NEW.priority, NEW.id) < (blocked_from_priority, blocked_from_id);
+  RETURN NULL;
+END $$;
+
+CREATE OR REPLACE TRIGGER steam_queue_reprioritize AFTER UPDATE OF priority ON steam_queue_jobs
+  FOR EACH ROW WHEN (NEW.state = 2 AND NEW.priority < OLD.priority) EXECUTE FUNCTION steam_queue_reprioritize();

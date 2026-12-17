@@ -5,7 +5,10 @@ module SteamQueue
     class << self
       # schema.rb doesn't dump functions, so a database loaded from it doesn't have them
       def ensure!
-        install unless ActiveRecord::Base.with_connection { |c| c.select_value("SELECT to_regproc('steam_queue_admit') IS NOT NULL") }
+        install unless ActiveRecord::Base.with_connection { |c| c.select_value(<<~SQL) }
+          SELECT to_regproc('steam_queue_admit') IS NOT NULL AND
+            EXISTS (SELECT FROM pg_trigger WHERE tgname = 'steam_queue_reprioritize' AND tgrelid = 'steam_queue_jobs'::regclass)
+        SQL
       end
 
       def install

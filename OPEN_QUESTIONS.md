@@ -29,7 +29,10 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 15. **Slots are handed over without counting them**, except 1 of every 64 times or if the limit changed. A slot leaked by deleting a running job with SQL is recovered then, or at the next heartbeat if the key was left without any. Is that enough, or should that be forbidden with a trigger?
 16. **The functions are created by the migration or at boot.** There's no way yet to upgrade them when the gem changes.
-17. **Executions are kept for a day**, like Solid Queue's finished jobs; GoodJob keeps them for 14. They include the arguments, which may be sensitive or large. There's no dashboard.
+17. **Executions are kept for a day**, like Solid Queue's finished jobs; GoodJob keeps them for 14. They include the arguments, unless the job has `log_arguments = false` or with `SteamQueue.record_arguments = false`. Should they be left out by default? There's no dashboard.
 18. **Queues**: wildcards and priorities between them (see Ideas in the README).
 19. **PgBouncer** in transaction mode should work, without `LISTEN`/`NOTIFY`, but hasn't been tested.
 20. **Partitioned tables.** Not for the queue: partitioning by state would move the row to another partition in each change, which costs more than a partial index. For the history, partitions by day would delete old jobs by dropping a table. Not needed yet, as someone has to create the partitions: a worker deletes about 300,000 old jobs per second on a laptop.
+21. **A job whose worker dies fails instead of running again**, and so does one killed because it didn't end before the shutdown timeout. `max_crashes` allows to repeat them, but for all the jobs of a worker. Should each job class be able to say that it's idempotent, and continuations resume on their own?
+22. **Keys are limited to 512 characters and queues to 255.** Longer ones raise when enqueueing. Should long keys be hashed instead?
+23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Should it be checked at boot?

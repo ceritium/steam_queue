@@ -1,14 +1,20 @@
 module SteamQueue
   class ThreadPool < Pool
     def start
-      @threads = Array.new(size) do |index|
-        Thread.new do
+      size.times { |index| start_thread(index) }
+    end
+
+    private
+      def start_thread(index)
+        @threads[index] = Thread.new do
           Thread.current.name = "steam_queue-#{index}"
           while block = @work.pop
             run(block)
           end
+        ensure
+          # A job killed it
+          start_thread(index) unless @work.closed?
         end
       end
-    end
   end
 end

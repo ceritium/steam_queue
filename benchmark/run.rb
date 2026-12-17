@@ -18,7 +18,7 @@ repetitions.times do |repetition|
   SYSTEMS.rotate(repetition).each do |system|
     sleep Integer(ENV.fetch("PAUSE", 0))
     env = { "SYSTEM" => system, "DATABASE_URL" => "postgresql:///benchmark_#{system}", "RAILS_ENV" => "production", "SECRET_KEY_BASE" => "x" * 40 }
-    output, error, status = Open3.capture3(env, RbConfig.ruby, "#{__dir__}/scenarios.rb")
+    output, error, status = Open3.capture3(env, RbConfig.ruby, "#{__dir__}/scenarios.rb", chdir: __dir__)
     warn "#{repetition + 1}/#{repetitions} #{system}: #{status.success? ? "ok" : error.lines.first(8).join}"
     JSON.parse(output.lines.last).each { |scenario, result| results[[ scenario, system ]] << result if result } if status.success?
   end

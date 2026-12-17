@@ -79,10 +79,17 @@ module WorkerTests
       assert_equal 0, SteamQueue::ProcessRecord.count
     end
 
-    test "stopping past the timeout kills running jobs and gives them back" do
+    test "stopping past the timeout kills running jobs, which fail" do
       SleepJob.perform_later("a", 30)
       with_worker(shutdown_timeout: 0.1, **pool) { wait_until { Event.any? } }
       assert_equal [ "a started" ], Event.names
+      assert_equal [ [ "failed", "SteamQueue: the worker stopped while running this job" ] ], Job.pluck(:state, :error)
+      assert_equal 0, SteamQueue::ProcessRecord.count
+    end
+
+    test "or gives them back, if they can be repeated" do
+      SleepJob.perform_later("a", 30)
+      with_worker(shutdown_timeout: 0.1, max_crashes: 2, **pool) { wait_until { Event.any? } }
       assert_equal [ [ "ready", 0, nil ] ], Job.pluck(:state, :crashes, :process_id)
     end
 
@@ -167,7 +174,7 @@ class CrashTest < SteamQueue::TestCase
       SteamQueue::ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '61 seconds'")
       assert SteamQueue::ProcessRecord.reap(60, 2)
       assert_empty Job.claim(process_id, [ "*" ], 10)
-      assert_not Job.finish(1, process_id)
+      assert_not Job.finish(1, process_id) if crashes.zero?
       assert_equal crashes + 1, Job.find(1).crashes
       assert_equal (crashes.zero? ? %w[ ready blocked ] : %w[ failed ready ]), states
     end
@@ -184,7 +191,7 @@ class CrashTest < SteamQueue::TestCase
     locked, unlock = Thread::Queue.new, Thread::Queue.new
     transaction = Thread.new { Job.transaction { Job.lock.find(1); locked << true; unlock.pop } }
     locked.pop
-    with_worker(heartbeat_interval: 0.1, alive_threshold: 30) do
+    with_worker(heartbeat_interval: 0.1, alive_threshold: 30, max_crashes: 2) do
       RecordJob.perform_later("new")
       wait_until(20) { Event.count == 2 }
       assert_equal [ "free", "new" ], Event.names.sort

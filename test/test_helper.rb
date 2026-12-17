@@ -10,6 +10,8 @@ ActiveRecord::Base.establish_connection(url: ENV.fetch("DATABASE_URL", "postgres
 ActiveRecord::Migration.verbose = false
 ActiveJob::Base.logger = Logger.new(ENV["LOG"] ? $stdout : nil)
 ActiveJob::Base.queue_adapter = :steam_queue
+# What the railtie does, after the gems are loaded
+ActiveJob::Base.include ActiveJob::EnqueueAfterTransactionCommit
 
 ActiveRecord::Base.with_connection do |connection|
   connection.execute("SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public")
@@ -52,6 +54,16 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
   end
 
   def states = Job.order(:id).pluck(:state)
+
+  def stub(object, name, replacement)
+    original = object.method(name) if object.singleton_methods(false).include?(name)
+    object.singleton_class.silence_redefinition_of_method(name)
+    object.define_singleton_method(name, &replacement)
+    yield
+  ensure
+    object.singleton_class.remove_method(name)
+    object.define_singleton_method(name, original) if original
+  end
 
   def wait_until(timeout = 10)
     Timeout.timeout(timeout) { sleep 0.01 until yield }

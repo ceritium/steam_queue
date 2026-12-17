@@ -30,7 +30,12 @@ module SteamQueue
 
       @tasks.each_value do |task|
         record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task, Time.current) }
-        record.with_lock { schedule(record, task, Time.current).save! } if record.schedule != task.schedule
+        next if record.schedule == task.schedule
+
+        record.with_lock do
+          perform_later(task) if due.exists?(key: task.key)
+          schedule(record, task, Time.current).save!
+        end
       end
     end
 
@@ -67,10 +72,19 @@ module SteamQueue
         Record.transaction do
           if record = due.lock("FOR UPDATE SKIP LOCKED").select("*, now() AS database_now").find_by(key: key)
             task = @tasks[key]
-            task.job_class.set(task.options).perform_later(*task.arguments, **task.keywords)
+            # Another worker has a newer configuration, or an older one, during a deploy. The last one to start decides.
+            next if record.schedule != task.schedule
+
+            perform_later(task)
             schedule(record, task, record.database_now).save!
           end
         end
+      end
+
+      def perform_later(task)
+        return task.job_class.set(task.options).perform_later(*task.arguments, **task.keywords) unless task.job_class.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
+
+        Job.enqueue_now(task.job_class.new(*task.arguments, **task.keywords).set(task.options))
       end
 
       # From the database's time: on a host whose clock is behind, its own could give the same run again

@@ -1,6 +1,9 @@
 module SteamQueue
   # Runs blocks, up to +size+ at a time. Subclasses decide what runs them.
   class Pool
+    # A job killed the thread that runs all of them
+    class Died < StandardError; end
+
     attr_reader :size
 
     def initialize(size, &on_free)
@@ -36,6 +39,10 @@ module SteamQueue
     def wait(timeout)
       deadline = now + timeout
       @threads.all? { |thread| thread.join([ deadline - now, 0 ].max) }
+    end
+
+    def dead?
+      !@work.closed? && @threads.any? && @threads.none?(&:alive?)
     end
 
     def kill

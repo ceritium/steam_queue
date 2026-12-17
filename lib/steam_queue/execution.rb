@@ -6,6 +6,8 @@ module SteamQueue
 
     PROGRESS_INTERVAL = 5
 
+    # Whether the job left a transaction open
+    attr_accessor :left_open
     attr_reader :id, :process_id, :batch_id, :batch_callback, :outcome, :error
 
     def self.current
@@ -50,23 +52,37 @@ module SteamQueue
       return unless transaction.open? || completed(progress) != completed(@written) || now - @written_at >= PROGRESS_INTERVAL
 
       write(progress, active_job.resumptions)
-      transaction.after_commit { @committed = progress }
-      transaction.after_rollback do
-        @written = @committed
-        @rolled_back = true
+      @unconfirmed = true
+      transaction.after_commit do
+        @committed = progress
+        @unconfirmed = false
       end
+      transaction.after_rollback { roll_back(@committed) }
     end
 
     # What the job has in memory, unless it was rolled back
     def progress_to_resume(data)
+      confirm
       @rolled_back ? data.merge("continuation" => @committed) : data
     end
 
     def advanced?
+      confirm
       !@rolled_back || @committed != @initial
     end
 
     private
+      # If the connection is lost in the commit, only the database knows if it was done
+      def confirm
+        roll_back(Job.where(id: id).pick(:payload)&.dig("continuation") || {}) if @unconfirmed
+      end
+
+      def roll_back(progress)
+        @written = @committed = progress
+        @rolled_back = true
+        @unconfirmed = false
+      end
+
       # A job that advances isn't the one crashing its workers
       def write(progress, resumptions)
         data = @data.merge("continuation" => progress, "resumptions" => resumptions)

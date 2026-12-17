@@ -15,7 +15,7 @@ module SteamQueue
       def enqueue_all(active_jobs, **attributes)
         return 0 if active_jobs.empty?
 
-        rows = active_jobs.map { |job| attributes_for(job).merge(attributes) }
+        rows = active_jobs.map { |job| attributes_for(job, **attributes) }
         ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
         active_jobs.each do |job|
           job.provider_job_id = ids.fetch(job.job_id)
@@ -23,6 +23,12 @@ module SteamQueue
         end
         notify(rows) if SteamQueue.listen_notify
         active_jobs.size
+      end
+
+      # For the jobs that must be committed with the current transaction. #enqueue could defer them until after the commit,
+      # and lose them
+      def enqueue_now(active_job, **attributes)
+        active_job.run_callbacks(:enqueue) { enqueue_all([ active_job ], **attributes) }
       end
 
       def admit(batch_size)
@@ -42,18 +48,21 @@ module SteamQueue
       end
 
       private
-        def attributes_for(active_job)
+        def attributes_for(active_job, batch_id: nil, batch_callback: false)
           retried = Execution.current
           retried = nil unless retried&.of?(active_job)
           data = active_job.serialize
           data = retried.progress_to_resume(data) if retried
           key, limit = data["steam_queue_limit"]
           scheduled_at = active_job.scheduled_at if active_job.scheduled_at&.future?
+          batch_id, batch_callback = retried.batch_id, retried.batch_callback if retried
+          recorded = SteamQueue.record_arguments && active_job.class.log_arguments?
 
           {
             active_job_id: active_job.job_id, queue: active_job.queue_name || "default", priority: active_job.priority || 0,
             key: key, key_limit: limit, run_at: scheduled_at, payload: data, state: initial_state(key, scheduled_at),
-            batch_id: retried ? retried.batch_id : join_open_batch, batch_callback: retried ? retried.batch_callback : false
+            recorded_payload: recorded ? nil : data.except("arguments"),
+            batch_id: batch_id || (join_open_batch unless retried), batch_callback: batch_callback
           }
         end
 
@@ -82,7 +91,7 @@ module SteamQueue
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
-        update!(state: self.class.send(:initial_state, key), error: nil, crashes: 0)
+        update!(state: self.class.send(:initial_state, key), error: nil, crashes: 0, process_id: nil)
         Batch.find_by(id: batch_id)&.reopen if batch_id && !batch_callback
       end
     end

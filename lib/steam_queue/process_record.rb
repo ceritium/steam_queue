@@ -9,10 +9,10 @@ module SteamQueue
       end
 
       def heartbeat(id)
-        where(id: id).update_all("last_heartbeat_at = clock_timestamp()").positive?
+        where(id: id).where("last_heartbeat_at > '-infinity'").update_all("last_heartbeat_at = clock_timestamp()").positive?
       end
 
-      def release(id, crashed: false, max_crashes: 0)
+      def release(id, crashed: false, max_crashes: 1)
         Functions.call("steam_queue_release(?, ?, ?, ?)::text", id, crashed, max_crashes, !!SteamQueue.keep_executions_for)
       end
 
