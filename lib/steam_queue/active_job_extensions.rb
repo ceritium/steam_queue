@@ -8,57 +8,43 @@ module SteamQueue
         super
       end
 
-      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it. Not inside a
-      # transaction of another database, which could still be rolled back.
+      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it
       def step(...)
-        super.tap { steam_queue_checkpoint if (ActiveRecord.all_open_transactions - [ SteamQueue::Job.with_connection(&:current_transaction) ]).empty? }
+        StepOutsideTransactions.check! if SteamQueue::Execution.current&.of?(self)
+        super.tap { steam_queue_checkpoint }
       end
 
       private
         def steam_queue_checkpoint
-          SteamQueue::Execution.current&.then { |execution| execution.checkpoint(self) if execution.of?(self) }
+          execution = SteamQueue::Execution.current
+          execution.checkpoint(self, advanced: continuation.advanced? || !!continuation.send(:current)&.advanced?) if execution&.of?(self)
         end
 
-        # Active Job resumes a job that fails after advancing. If that was rolled back it would fail forever.
         def resume_job(exception)
           execution = SteamQueue::Execution.current
-          # And if the job runs in a transaction, resuming it would commit what it did since it advanced, and then do it again.
-          raise exception if exception.is_a?(StandardError) && execution&.of?(self) && (ActiveRecord.all_open_transactions.any? || !execution.advanced?)
+          return super unless execution&.of?(self)
 
-          execution.resumed = true if execution&.of?(self)
+          execution.resumed = true
           super
-          return unless execution&.of?(self)
           raise exception unless successfully_enqueued?
 
           exception.is_a?(ActiveJob::Continuation::Interrupt) ? execution.handled(:interrupted, nil) : execution.handled(:retried, exception)
         end
     end
 
-    # Active Record forbids advancing inside a transaction, as the progress could be saved without the changes, or the other
-    # way around. Here they're committed together, if the transaction is in the database of the queue.
-    module TransactionalCheckpoints
-      def checkpoint!
-        open = ActiveRecord.all_open_transactions
-        return super unless open.one? && open.first.equal?(SteamQueue::Job.with_connection(&:current_transaction))
+    # Active Record forbids saving the progress inside a transaction, which could be rolled back. But by then the cursor has
+    # moved, and a retry would skip an item. It doesn't check the end of a step.
+    module StepOutsideTransactions
+      def self.check!
+        return if ActiveRecord.all_open_transactions.none?
 
-        if (execution = SteamQueue::Execution.current)&.of?(self)
-          execution.checkpoint(self)
-        elsif self.class.queue_adapter_name == "test"
-          # Without a worker nobody knows if it's rolled back, so it can't be resumed
-          @steam_queue_unresumable = true
-        else
-          return super
-        end
-
-        interrupt!(reason: :stopping) if queue_adapter.stopping?
+        raise ActiveJob::Continuation::CheckpointError, "A step can't run, nor its cursor advance, inside a transaction"
       end
 
-      private
-        def resume_job(exception)
-          raise exception if @steam_queue_unresumable
-
-          super
-        end
+      def set!(...)
+        StepOutsideTransactions.check!
+        super
+      end
     end
 
     # Here Active Job handles the error as if it was raised in #perform, but without running any of it
@@ -136,10 +122,10 @@ ActiveSupport.on_load(:active_job) do
   prepend SteamQueue::ActiveJobExtensions::Enqueuing
   prepend SteamQueue::ActiveJobExtensions::Interruptions
 end
-ActiveSupport.on_load(:active_job_continuable) { prepend SteamQueue::ActiveJobExtensions::Continuable }
-# Rails prepends this one later, so it runs before ours
-require "active_record/railties/job_checkpoints"
-ActiveRecord::Railties::JobCheckpoints.prepend SteamQueue::ActiveJobExtensions::TransactionalCheckpoints
+# Not with the load hook, which runs before there are steps
+require "active_job/continuation"
+ActiveJob::Continuable.prepend SteamQueue::ActiveJobExtensions::Continuable
+ActiveJob::Continuation::Step.prepend SteamQueue::ActiveJobExtensions::StepOutsideTransactions
 ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
 # Rails prepends this one later, and it would put off the jobs before they're checked
 ActiveJob::EnqueueAfterTransactionCommit::ActiveJobMethods.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing

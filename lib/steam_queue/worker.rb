@@ -246,15 +246,17 @@ module SteamQueue
       end
 
       def perform(token, id, process_id, payload, batch_id, batch_callback, interruption, advanced)
-        outcome, error = :failed, ThreadKilled.new("The job killed the thread that ran it")
-        outcome, error, retries = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
+        outcome, error = :failed, killed
+        outcome, error, retry_row = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
       ensure
-        finish(token, id, process_id, outcome, error, retries || [])
+        finish(token, id, process_id, outcome, error, retry_row)
         @unsettled_batches[batch_id] = true if batch_id && !batch_callback
         @finished << id
         # Not if it couldn't finish, or it would be taken for a lost claim and run again
         @running.delete_pair([ process_id, id ], token)
       end
+
+      def killed = ThreadKilled.new("The job killed the thread that ran it")
 
       def execute
         pid = ::Process.pid
@@ -272,24 +274,26 @@ module SteamQueue
         left_open = OpenTransactions.discard || execution&.left_open
         OpenTransactions.reset_roles
         outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
+        # Its transactions were rolled back without an error
+        outcome, error = :failed, killed if Thread.current.status == "aborting" && outcome != :failed
         # A job that fails is kept, so it must not be retried too
-        [ outcome, error, outcome == :failed ? [] : execution.retries ]
+        [ outcome, error, (execution.retry_row unless outcome == :failed) ]
       end
 
       # Retries for as long as it takes: the job already ran, and nobody else can finish it while this process is alive.
-      def finish(token, id, process_id, outcome, error, retries)
+      def finish(token, id, process_id, outcome, error, retry_row)
         delay = 0.1
         begin
           return if @abandoned || !@running[[ process_id, id ]].equal?(token)
 
-          granted = renewing_connection { Job.finish(id, process_id, outcome, error && SteamQueue.describe(error), retries:) }
+          granted = renewing_connection { Job.finish(id, process_id, outcome, error && SteamQueue.describe(error), retry_row:) }
           @granted << granted if granted&.positive?
           # As jobs are run, so that the connections it uses are given back
           ActiveJob::Callbacks.run_callbacks(:execute) { SteamQueue.failed(id, error) } if granted && outcome == :failed
         rescue => failure
           SteamQueue.report(failure)
-          if retries.any? && invalid?(failure)
-            outcome, error, retries = :failed, failure, []
+          if retry_row && invalid?(failure)
+            outcome, error, retry_row = :failed, failure, nil
             retry
           end
           sleep delay

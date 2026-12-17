@@ -10,6 +10,8 @@ module SteamQueue
           Thread.current.name = "steam_queue-#{index}"
           while block = @work.pop
             run(block)
+            # A thread that a job killed can go on, if something else is raised while it dies
+            break if Thread.current.status == "aborting"
           end
         ensure
           # A job killed it

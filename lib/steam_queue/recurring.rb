@@ -103,6 +103,8 @@ module SteamQueue
         return if placed?(record, task, now)
 
         record.with_lock do
+          # The first one may be old, if it waited for something
+          now = Functions.call("clock_timestamp()")
           next if placed?(record, task, now)
 
           perform_later(task) if due.exists?(key: task.key)

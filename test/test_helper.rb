@@ -12,6 +12,7 @@ ActiveJob::Base.logger = Logger.new(ENV["LOG"] ? $stdout : nil)
 ActiveJob::Base.queue_adapter = :steam_queue
 # What the railtie does, after the gems are loaded
 ActiveJob::Base.include ActiveJob::EnqueueAfterTransactionCommit
+require "active_record/railties/job_checkpoints"
 ActiveSupport.on_load(:active_job_continuable) { prepend ActiveRecord::Railties::JobCheckpoints }
 
 ActiveRecord::Base.with_connection do |connection|

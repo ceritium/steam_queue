@@ -111,7 +111,7 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
 
-With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. If a job calls `retry_job` in a transaction that is rolled back, its retry is undone too, so the job fails instead of disappearing.
+With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of a job is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back.
 
 Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
 
@@ -177,22 +177,20 @@ Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless
 
 ## Continuations
 
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved as they run, when a step ends, the first time the cursor advances and every 5 s, so if the worker dies they resume from there.
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved each time a step ends or its cursor advances, so if the worker dies they resume from there.
 
-Advance the cursor inside a transaction to commit it with the changes of each item, which are then applied exactly once even if the worker is killed:
+Advance the cursor after the changes of each item:
 
 ```ruby
 step :rows do |step|
   import.rows.find_each(start: step.cursor) do |row|
-    ActiveRecord::Base.transaction do
-      row.process!
-      step.advance! from: row.id
-    end
+    row.process!
+    step.advance! from: row.id
   end
 end
 ```
 
-Rails raises an error if you do this with other backends, or with `perform_now`, as they could save the cursor without the changes. With the `:test` adapter it's allowed, but the job isn't resumed if it fails.
+Only the item that was cut off halfway can be repeated, so use continuations for jobs whose steps and items can be. A step can't run, nor its cursor advance, inside a transaction: the progress could be saved without the changes, or the other way around, so it raises `ActiveJob::Continuation::CheckpointError`.
 
 ## Recurring jobs
 

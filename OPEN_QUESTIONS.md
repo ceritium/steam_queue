@@ -14,10 +14,10 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 ## Continuations
 
-8. **The progress is saved every 5 s** outside transactions. Should it be configurable, or per job?
+8. **The progress is saved every time the cursor advances**, about 0.2 ms each with a local database. Should jobs with many tiny items be able to save it less often?
 9. **`resume_options` waits 5 s by default** in Rails, also when a deploy interrupts the job. The job also gives up its concurrency slot meanwhile. Should an interrupted job go back to the queue at once, keeping its slot?
-10. **Advancing the cursor inside a transaction** is only safe with this backend. Is it a feature to promote, or a trap for whoever switches to another one?
-11. **Private API of Rails.** Saving the progress overrides `checkpoint!` and `resume_job`, both undocumented, and the check of Active Record that forbids advancing inside a transaction. Better to propose a public hook to Rails?
+10. **Advancing the cursor inside a transaction** was allowed, to apply each item exactly once, and caused most of the bugs that the reviews found. It raises now, as Rails does.
+11. **Private API of Rails.** Saving the progress overrides `checkpoint!` and `resume_job`, both undocumented. Better to propose a public hook to Rails?
 12. **A job that another worker took over** stops with an exception that also runs its `after_discard` blocks, although the job isn't discarded.
 
 ## Transactions
@@ -37,4 +37,4 @@ Decisions made without discussing them, and doubts to settle before a first rele
 22. **Keys are limited to 512 characters and queues to 255.** Longer ones raise when enqueueing. Should keys be looked up by a 64-bit hash, like in Solid Cache? Longer ones would fit and the indexes would be smaller, but nobody has measured by how much, and two keys with the same hash would share their limit.
 23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Workers warn about it. Should they refuse to start?
 24. **A host that vanishes** halfway through a transaction that locks a key holds its jobs, though not those of other keys, until PostgreSQL notices: 2 hours by default (`tcp_keepalives_idle`). Workers also wait for the system's timeout if the database's host vanishes. Should the README recommend shorter ones?
-25. **A bug in Rails loses the open transaction** if the connection drops twice in a row while it reconnects: its queries are then committed one by one. `lib/steam_queue/reconnection.rb` fixes it for the whole app, except if Rails gives up reconnecting, or a `Timeout` cuts it off, and the app rescues that error inside the transaction and goes on. Report it to Rails?
+25. **Two bugs of Rails lose the open transaction** if its connection drops. `lib/steam_queue/reconnection.rb` fixes them for the whole app. Rails has fixed them too, but hasn't released it: remove ours then.

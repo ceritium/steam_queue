@@ -105,9 +105,9 @@ class LostJobsTest < SteamQueue::TestCase
         (step.cursor...items).each do |item|
           Event.transaction do
             Event.create!(name: item.to_s)
-            step.advance!
             hook&.call(item)
           end
+          step.advance!
         end
       end
     end
@@ -294,7 +294,7 @@ class LostJobsTest < SteamQueue::TestCase
     Job.claim(process_id, [ "*" ], 1)
     ProcessRecord.release(process_id, crashed: true)
     drain
-    assert_nil Job.finish(1, process_id, :retried, nil, retries: [ { active_job_id: "x", queue: "default", state: :ready, payload: {} } ])
+    assert_nil Job.finish(1, process_id, :retried, nil, retry_row: { active_job_id: "x", queue: "default", state: :ready, payload: {} })
     assert_empty Job.all
     assert_equal [ "a" ], Event.names
   end
@@ -687,45 +687,35 @@ class LostJobsTest < SteamQueue::TestCase
     end
   end
 
-  test "a job that's retried in a transaction that is rolled back fails, unless it's retried again" do
-    [ true, false ].each do |nested|
-      UndoneRetryJob.perform_later(nested, false)
-      drain
-      assert_match(/rolled back/, Job.sole.error)
-      Job.delete_all
-
-      UndoneRetryJob.perform_later(nested, true)
+  test "a job that's retried in a transaction is retried once, even if it's rolled back or the job is retried again" do
+    [ true, false ].product([ true, false ]).each do |nested, again|
+      UndoneRetryJob.perform_later(nested, again)
       drain
       assert_equal 0, Job.count
-      assert_equal [ "attempt 1", "attempt 1", "attempt 2" ], Event.names
+      assert_equal [ "attempt 1", "attempt 2" ], Event.names
       Event.delete_all
     end
   end
 
-  class LostCommitJob < ApplicationJob
-    def perform
-      Event.transaction do
-        retry_job
-        Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") rescue nil }
-      end
-    rescue ActiveRecord::ActiveRecordError
+  class DyingThreadJob < ApplicationJob
+    def perform(goes_on)
+      Thread.exit
+    ensure
+      # Either way the thread isn't killed in the end
+      Event.create!(name: "rolled back")
+      goes_on ? (return) : raise("boom")
     end
   end
 
-  test "a job that's retried in a transaction whose connection is lost fails" do
-    LostCommitJob.perform_later
-    drain
-    assert_match(/rolled back/, Job.sole.error)
+  test "a job that kills its thread fails, and the thread isn't used again even if it goes on" do
+    [ true, false ].each { |goes_on| DyingThreadJob.perform_later(goes_on) }
+    3.times { |item| InsertJob.perform_later(item.to_s) }
+    with_worker(threads: 1) { wait_until { Job.count == 2 && Job.failed.count == 2 } }
+    assert_equal %w[ 0 1 2 ], Event.names
   end
 
-  test "a retry whose transaction was committed isn't lost even if the response was" do
-    UndoneRetryJob.perform_later(false, false)
-    process_id = ProcessRecord.register(SecureRandom.uuid)
-    id, payload, = Job.claim(process_id, [ "*" ], 1).sole
-    execution = SteamQueue::Execution.new(id, process_id, payload)
-    Job.create!(active_job_id: Job.find(id).active_job_id, queue: "default", state: :ready, payload: {})
-    execution.perform
-    assert_equal :retried, execution.outcome
+  class InsertJob < ApplicationJob
+    def perform(name) = Event.transaction { Event.create!(name: name) }
   end
 
   class RescuedTimeoutJob < ApplicationJob

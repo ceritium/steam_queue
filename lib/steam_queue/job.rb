@@ -59,10 +59,10 @@ module SteamQueue
       end
 
       # Nil if the job no longer belongs to the process, and if not the id of the job that got its slot, or 0
-      def finish(id, process_id, outcome = :succeeded, error = nil, retries: [])
-        if retries.any?
-          granted = transaction { finish(id, process_id, outcome, error).tap { |finished| writing { insert_all!(retries) } if finished } }
-          notify(retries) if granted && SteamQueue.listen_notify
+      def finish(id, process_id, outcome = :succeeded, error = nil, retry_row: nil)
+        if retry_row
+          granted = transaction { finish(id, process_id, outcome, error).tap { |finished| writing { insert!(retry_row) } if finished } }
+          notify([ retry_row ]) if granted && SteamQueue.listen_notify
           return granted
         end
 
@@ -73,13 +73,10 @@ module SteamQueue
         def insert(active_jobs, **attributes)
           rows = active_jobs.map { |job| attributes_for(job, **attributes) }
           execution = Execution.current
-          execution = nil unless active_jobs.one? && execution&.of?(active_jobs.first)
-          # Inside a transaction of the job, that one decides
-          execution.retried_in(current_transaction) if execution && current_transaction.open?
-          if execution && !current_transaction.open?
-            # They're inserted later, when the job can't rescue an error anymore
+          if active_jobs.one? && execution&.of?(active_jobs.first)
+            # It's inserted later, when the job can't rescue an error anymore
             ActiveSupport::JSON.encode(rows)
-            execution.retries.concat(rows)
+            execution.retry_row = rows.first
             active_jobs.first.successfully_enqueued = true
             return 1
           end
@@ -98,7 +95,6 @@ module SteamQueue
           retried = Execution.current
           retried = nil unless retried&.of?(active_job)
           data = active_job.serialize
-          data = retried.progress_to_resume(data) if retried
           key, limit = data["steam_queue_limit"]
           scheduled_at = active_job.scheduled_at if active_job.scheduled_at&.future?
           batch_id, batch_callback = retried.batch_id, retried.batch_callback if retried

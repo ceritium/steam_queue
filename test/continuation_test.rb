@@ -29,9 +29,9 @@ class ContinuationTest < SteamQueue::TestCase
         (step.cursor...items).each do |item|
           Event.transaction do
             Event.create!(name: item.to_s)
-            step.advance!
             hook!(item)
           end
+          step.advance!
         end
       end
     end
@@ -42,13 +42,13 @@ class ContinuationTest < SteamQueue::TestCase
       step(:items, start: [ 0 ]) do |step|
         cursor = step.cursor
         while cursor[0] < items
+          item = cursor[0]
           Event.transaction do
-            item = cursor[0]
             Event.create!(name: item.to_s)
-            cursor[0] += 1
-            step.set!(cursor)
             hook!(item)
           end
+          cursor[0] += 1
+          step.set!(cursor)
         end
       end
     end
@@ -71,16 +71,6 @@ class ContinuationTest < SteamQueue::TestCase
 
   def release_dead_processes
     SteamQueue::ProcessRecord.ids.each { |id| SteamQueue::ProcessRecord.release(id, crashed: true) }
-  end
-
-  def drain_interruptions
-    hook, ContinuableJob.hook = ContinuableJob.hook, ->(_) { raise "The job shouldn't run here" }
-    return if Job.where(advanced: true).any? || Job.where.not(interruption: nil).none?
-
-    drain
-    Job.failed.each(&:retry!)
-  ensure
-    ContinuableJob.hook = hook
   end
 
   test "a stopping worker interrupts the job, and another one resumes it" do
@@ -106,7 +96,7 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal 1, batch.reload.total_jobs
   end
 
-  test "a job whose worker is killed resumes from the last completed step" do
+  test "a job whose worker is killed resumes from the item it was doing" do
     ContinuableJob.hook = ->(item) { ::Process.kill(:KILL, ::Process.pid) if item == 3 }
     StepsJob.perform_later(5)
     ::Process.wait(fork_worker)
@@ -114,7 +104,7 @@ class ContinuationTest < SteamQueue::TestCase
 
     ContinuableJob.hook = nil
     drain
-    assert_equal [ "first", *0..3, *0..4, "last" ].map(&:to_s), Event.names
+    assert_equal [ "first", *0..3, *3..4, "last" ].map(&:to_s), Event.names
   end
 
   class AfterStepsJob < ApplicationJob
@@ -139,27 +129,41 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal %w[ charge end ], Event.names
   end
 
-  class WrappedJob < ApplicationJob
-    around_perform { |_, block| Event.transaction { block.call } }
+  class InTransactionJob < ApplicationJob
     include ActiveJob::Continuable
+    self.resume_options = { wait: 0 }
+    retry_on StandardError, wait: 0, attempts: 4
 
-    def perform
-      step(:items, start: 1) do |step|
-        (step.cursor..3).each do |item|
-          Event.create!(name: item.to_s)
-          raise "boom" if item == 2
-
-          step.advance!
-        end
+    def perform(what)
+      Event.transaction { step(:first) { Event.create!(name: "first") } } if what == "step"
+      step(:items, start: 0) do |step|
+        Event.transaction { Event.create!(name: step.cursor.to_s); step.advance! } while step.cursor < 3
       end
     end
   end
 
-  test "a job that fails inside its own transaction isn't resumed, and leaves nothing done" do
+  test "steps can't run nor advance inside a transaction, and nothing is skipped when they're retried" do
+    %w[ step cursor ].each do |what|
+      InTransactionJob.perform_later(what)
+      drain
+      assert_match(/CheckpointError/, Job.sole.error)
+      assert_empty Event.names
+      Job.delete_all
+    end
+  end
+
+  class WrappedJob < ApplicationJob
+    around_perform { |_, block| Event.transaction { block.call } }
+    include ActiveJob::Continuable
+
+    def perform = step(:first) { Event.create!(name: "first") }
+  end
+
+  test "nor in a job that runs whole in a transaction" do
     WrappedJob.perform_later
     drain
-    assert_match(/boom/, Job.sole.error)
-    assert_empty Event.all
+    assert_match(/CheckpointError/, Job.sole.error)
+    assert_empty Event.names
   end
 
   class PoisonJob < ApplicationJob
@@ -168,10 +172,8 @@ class ContinuationTest < SteamQueue::TestCase
 
     def perform
       step(:items, start: 1) do |step|
-        (step.cursor..10).each do |item|
-          ::Process.kill(:KILL, ::Process.pid) if item == 9
-          step.advance!
-        end
+        step.advance!
+        ::Process.kill(:KILL, ::Process.pid)
       end
     end
   end
@@ -188,63 +190,26 @@ class ContinuationTest < SteamQueue::TestCase
     assert_match(/died 3 times/, Job.sole.error)
   end
 
-  class OtherDatabase < ActiveRecord::Base
-    self.abstract_class = true
-  end
-
-  class OtherDatabaseJob < ApplicationJob
-    include ActiveJob::Continuable
-
-    def perform
-      OtherDatabase.transaction do
-        step(:payments) { }
-        ContinuableJob.hook.call(SteamQueue::Job.sole.payload["continuation"])
-      end
-      raise "boom"
-    end
-  end
-
-  test "a step isn't saved inside a transaction of another database" do
-    OtherDatabase.establish_connection(ActiveRecord::Base.connection_db_config.configuration_hash)
-    saved = []
-    ContinuableJob.hook = ->(progress) { saved << progress }
-    OtherDatabaseJob.resume_options = { wait: 1.hour }
-    OtherDatabaseJob.perform_later
-    with_worker { wait_until { Job.scheduled.any? } }
-    assert_equal [ { "completed" => [] } ], saved
-    assert_equal [ "payments" ], Job.sole.payload.dig("continuation", "completed")
-  ensure
-    OtherDatabase.remove_connection
-  end
-
-  class FailedCheckpointJob < ApplicationJob
-    include ActiveJob::Continuable
-    self.resume_options = { wait: 0 }
-
-    def perform
-      step(:items, start: 1) do |step|
-        (step.cursor..5).each do |item|
-          ActiveRecord::Base.transaction do |transaction|
-            Event.create!(name: "item #{item}")
-            ContinuableJob.hook.call(item)
-            step.advance!
-          end
-        end
-      end
-    end
-  end
-
-  test "an item isn't skipped if saving the cursor is what fails" do
+  test "an item isn't repeated nor skipped if saving the cursor fails" do
     failed = false
     ContinuableJob.hook = ->(item) do
       next if item != 3 || failed
 
       failed = true
-      Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") rescue nil }
+      Event.current_transaction.after_commit do
+        Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") rescue nil }
+      end
     end
-    FailedCheckpointJob.perform_later
+    TransactionalJob.perform_later(6)
     drain
-    assert_equal (1..5).map { |item| "item #{item}" }, Event.order(:id).pluck(:name)
+    assert_equal (0...6).map(&:to_s), Event.names
+  end
+
+  test "an item whose commit was cut off isn't taken for done, nor for undone" do
+    ContinuableJob.hook = ->(item) { Event.current_transaction.after_commit { raise "cut off" } if item == 3 && Event.where(name: "3").one? }
+    TransactionalJob.perform_later(6)
+    drain
+    assert_equal [ *0..3, *3..5 ].map(&:to_s), Event.names
   end
 
   class CursorJob < ApplicationJob
@@ -271,27 +236,7 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal [ "from 0", "from 1" ], Event.names
   end
 
-  test "changes committed with the cursor are applied exactly once despite kill -9" do
-    ContinuableJob.hook = ->(_) { sleep 0.002 }
-    TransactionalJob.perform_later(300)
-    kills = 0
-    until Job.none?
-      pid = fork_worker(threads: 1)
-      sleep 0.15 + rand / 10
-      ::Process.kill(:KILL, pid)
-      ::Process.wait(pid)
-      release_dead_processes
-      # Those that died before advancing, or three times in a row
-      drain_interruptions
-      Job.failed.each(&:retry!)
-      kills += 1
-      raise "Too many kills" if kills > 100
-    end
-    assert_operator kills, :>, 1
-    assert_equal (0...300).map(&:to_s), Event.names
-  end
-
-  test "an interruption inside a transaction resumes from what was committed" do
+  test "an interruption repeats nothing" do
     reached = Thread::Queue.new
     ContinuableJob.hook = ->(item) { reached << item; sleep 0.02 }
     TransactionalJob.perform_later(30)
@@ -301,7 +246,7 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal (0...30).map(&:to_s), Event.names
   end
 
-  test "an error that rolls back the cursor resumes from what was committed" do
+  test "an error repeats only its own item" do
     failures = [ 3 ]
     ContinuableJob.hook = ->(item) { raise "boom" if failures.delete(item) }
     TransactionalJob.perform_later(6)
@@ -320,7 +265,7 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal (0...5).map(&:to_s), Event.names
   end
 
-  test "an error that always rolls back the cursor fails the job with its progress" do
+  test "an error in the same item again fails the job with its progress" do
     ContinuableJob.hook = ->(item) { raise "boom" if item == 3 }
     TransactionalJob.perform_later(6)
     with_worker { wait_until { Job.failed.any? } }
@@ -375,18 +320,7 @@ class ContinuationTest < SteamQueue::TestCase
     assert_equal [ "first", "0", "1", "last" ], Event.names
   end
 
-  test "a job that advances inside transactions can be tested without a worker, but isn't resumed" do
-    assert_raises(ActiveJob::Continuation::CheckpointError) { TransactionalJob.perform_now(2) }
-    TransactionalJob.queue_adapter = :test
-    TransactionalJob.perform_now(2)
-    assert_equal %w[ 0 1 ], Event.names
-
-    ContinuableJob.hook = ->(item) { raise "boom" if item == 3 }
-    Event.delete_all
-    assert_raises(RuntimeError) { TransactionalJob.perform_now(5) }
-    assert_equal %w[ 0 1 2 ], Event.names
-    assert_empty TransactionalJob.queue_adapter.enqueued_jobs
-  ensure
-    TransactionalJob.queue_adapter = :steam_queue
+  test "advancing inside a transaction raises outside a worker too" do
+    assert_raises(ActiveJob::Continuation::CheckpointError) { InTransactionJob.new.tap { |job| job.arguments = [ "cursor" ] }.perform("cursor") }
   end
 end
