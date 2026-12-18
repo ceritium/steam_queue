@@ -5,7 +5,7 @@ module SteamQueue
     class InstallGenerator < UpdateGenerator
       def configure_adapter
         # It would win over ours, which is inserted before
-        gsub_file "config/environments/production.rb", /^ *config\.active_job\.queue_adapter = .*\n/, ""
+        gsub_file "config/environments/production.rb", /^ *config\.active_job\.queue_adapter *= .*\n/, ""
         environment <<~RUBY, env: "production"
           config.active_job.queue_adapter = :steam_queue
           # Jobs are committed with the transaction that enqueues them

@@ -83,7 +83,8 @@ module SteamQueue
       end
 
       # In a cron, "every 90 minutes" is every hour, and "every 10 days" is also the 31st and the 1st. Fugit takes only the first
-      # time of "every day at 8:15 and 17:30", and the hours of "every 2 hours and 30 minutes".
+      # time of "every day at 8:15 and 17:30", the hours of "every 2 hours and 30 minutes", and every hour of "every 2 hours from
+      # 8 to 18".
       def valid_schedule?(schedule)
         # Fugit would choose a random time after each run, even one later the same day
         return false if schedule.include?("~") || schedule.match?(/every\s+\d+\s*[a-z]+\s+and\s+\d/i)
@@ -91,6 +92,7 @@ module SteamQueue
         cron = Fugit.parse(schedule, multi: :fail)
         return false unless cron.is_a?(Fugit::Cron)
         return true if cron.original == schedule
+        return false if schedule[/every\s+(\d+)\s*(?!st|nd|rd|th)[a-z]/i, 1].to_i > 1 && !cron.original.include?("*/")
 
         fields = cron.original.split.grep_v(/[a-z]/i).reverse
         fields.zip(CYCLES).all? { |field, size| (every = field[/\*\/(\d+)/, 1]&.to_i).nil? || (every.positive? && (size % every).zero?) }
@@ -155,14 +157,21 @@ module SteamQueue
 
       def next_time(schedule, from)
         cron = Fugit.parse(schedule.strip)
-        # Fugit would take it from the environment
-        cron = Fugit::Cron.parse("#{cron.original} #{(Time.zone || Time.find_zone!("UTC")).tzinfo.name}") unless cron.timezone
+        zone = cron.timezone || (Time.zone || Time.find_zone!("UTC")).tzinfo
+        # Fugit skips days and runs when the clock changes, so it's given the local time as if it was UTC, which never does
+        cron = Fugit::Cron.parse("#{cron.original.delete_suffix(cron.zone.to_s)} UTC")
 
-        time = from
+        period = zone.period_for(from)
         loop do
-          # Fugit skips a run with the same local time as this one, in its own zone. No run has it in the last zone of all.
-          time = cron.next_time(time.in_time_zone("Etc/GMT+12")).to_t
-          return time unless cron.hours && repeated?(time, cron.timezone)
+          time = cron.next_time((from + period.observed_utc_offset).utc).to_t - period.observed_utc_offset
+          change = period.end_transition&.at&.to_time
+          if change && time >= change
+            from, period = change - 1, zone.period_for(change)
+          elsif cron.hours && repeated?(time, zone)
+            from = time
+          else
+            return time
+          end
         end
       end
 

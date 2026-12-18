@@ -89,6 +89,11 @@ class RecurringTest < SteamQueue::TestCase
         assert_equal [ "07 07:30", "09 06:30" ], runs("30 2 * * * America/New_York", [ 2026, 3, 7, 0 ], 2, late:)
       end
     end
+    # The day of the 5th has no midnight
+    assert_equal [ "29 07:00", "05 06:00", "12 06:00" ], runs("every sunday at 3am America/Santiago", [ 2027, 8, 28 ], 3)
+    assert_equal [ "05 04:00", "05 04:30" ], runs("*/30 * * * 0 America/Santiago", [ 2027, 9, 4 ], 2)
+    # The 1st has two
+    assert_equal [ "01 04:00", "01 05:00" ], runs("0 0 1 * * America/Havana", [ 2026, 10, 15 ], 2)
     # With the same time in UTC as the run in its zone
     assert_equal [ "01 07:00" ], runs("0 2 * * * America/New_York", [ 2026, 11, 1, 2 ], 1)
   end
@@ -129,10 +134,12 @@ class RecurringTest < SteamQueue::TestCase
     assert_raises(ArgumentError) { recurring(class: "Missing") }
     # Fugit would run these at other times
     [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours", "every 45 minutes", "every 10 days", "every 5 months",
-      "every 18 months", "every 2 hours and 30 minutes", "every  90 minutes", "at 5pm every 2 days", "0 0~5 * * *" ].each do |schedule|
+      "every 18 months", "every 2 hours and 30 minutes", "every  90 minutes", "at 5pm every 2 days", "0 0~5 * * *", "every 2 hours from 8am to 6pm", "from 8am to 6pm every 2 hours",
+      "every 2 hours from 8am to 6pm Europe/Madrid" ].each do |schedule|
       assert_raises(ArgumentError, schedule) { recurring(schedule:) }
     end
-    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *", "every 15 minutes from monday to friday", "every 2 hours Europe/Madrid" ].each { |schedule| recurring(schedule:) }
+    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *", "every 15 minutes from monday to friday", "every 2 hours Europe/Madrid",
+      "every 1 hour from 8am to 6pm", "every 30 minutes from 8am to 6pm", "every 15th of the month", "@daily" ].each { |schedule| recurring(schedule:) }
   end
 
   test "a task that can't be enqueued doesn't keep the worker from starting" do

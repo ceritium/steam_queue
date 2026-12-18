@@ -1,5 +1,5 @@
-# Removes the batches and the progress of continuations. Let the batches finish and stop the workers first: the previous ones
-# can't use the new functions.
+# Removes the batches and the progress of continuations. Let the batches finish, and then stop the workers and everything that
+# enqueues jobs until the new version of the gem is deployed: the previous one can't use these tables.
 class UpgradeSteamQueueTo5 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
   def up
     drop_table :steam_queue_batches, if_exists: true
@@ -9,6 +9,7 @@ class UpgradeSteamQueueTo5 < ActiveRecord::Migration[<%= ActiveRecord::Migration
     SteamQueue::Functions.install
   end
 
+  # The previous version of the gem needs the tables of the batches, which it doesn't bring back
   def down
     change_table_comment :steam_queue_jobs, "SteamQueue 4"
   end

@@ -1,7 +1,7 @@
 module SteamQueue
   # Runs every job in its own fiber, all of them on a single thread.
   class FiberPool < Pool
-    # Async stops the reactor, and with it the other jobs, if a child task raises something that isn't a StandardError
+    # Async stops the reactor, and with it the other jobs, if a task raises something that isn't a StandardError
     module Contained
       def async(*, **, &block)
         super do |task, *arguments|
@@ -37,11 +37,15 @@ module SteamQueue
 
       def react
         Async do |task|
-          task.extend(Contained)
+          # The reactor is the parent of the tasks of Fiber.schedule
+          [ task, Fiber.scheduler ].each { |parent| parent.extend(Contained) }
           while block = @work.pop
             task.async(block) { |_, work| run(work) }
           end
         end
+      rescue Exception => error
+        # Joining the thread would raise it again in the worker, which has to release its jobs
+        SteamQueue.report(error)
       end
   end
 end

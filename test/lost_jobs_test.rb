@@ -703,6 +703,18 @@ class LostJobsTest < SteamQueue::TestCase
     end
   end
 
+  class StopsReactorJob < ApplicationJob
+    def perform = Async::Task.new { raise NotImplementedError }.run
+  end
+
+  test "the jobs of a worker whose reactor stopped are released at once" do
+    [ SleepingJob, StopsReactorJob ].each(&:perform_later)
+    worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02)
+    assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+    assert_equal 0, Job.running.count
+    assert_equal 0, ProcessRecord.count
+  end
+
   test "a job can enqueue copies of itself with another id" do
     %w[ dup deserialize ].each { |how| CopiesJob.perform_later(how) }
     drain
@@ -729,6 +741,7 @@ class LostJobsTest < SteamQueue::TestCase
       when "child" then Async { raise NotImplementedError, "in a child task" }.wait
       when "grandchild" then Async { Async { raise NotImplementedError, "in a child task" }.wait }.wait
       when "exit" then Async { exit }.wait
+      when "schedule" then Fiber.schedule { raise NotImplementedError }
       when "stop" then Async { sleep }.tap(&:stop).wait
       end
     end
@@ -740,8 +753,8 @@ class LostJobsTest < SteamQueue::TestCase
 
   test "any error in a child task of a job fails only that job" do
     2.times { SleepingJob.perform_later }
-    %w[ child grandchild exit stop ].each { |how| ChildErrorJob.perform_later(how) }
-    drain(fibers: 6)
+    %w[ child grandchild exit stop schedule ].each { |how| ChildErrorJob.perform_later(how) }
+    drain(fibers: 7)
     assert_equal %w[ slept slept ], Event.names
     assert_equal 3, Job.count
     child, grandchild, exited = Job.order(:id).pluck(:error)
