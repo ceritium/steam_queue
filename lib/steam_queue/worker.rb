@@ -238,16 +238,16 @@ module SteamQueue
 
       def start(jobs)
         process_id = @process_id
-        jobs.each do |id, payload, batch_id, batch_callback, _priority, interruption, advanced|
+        jobs.each do |id, payload, batch_id, batch_callback, _priority, interruption|
           # The same process can run it again if it fails and is retried
           token = @running[[ process_id, id ]] = Object.new
-          @pool.post { perform(token, id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
+          @pool.post { perform(token, id, process_id, payload, batch_id, batch_callback, interruption) }
         end
       end
 
-      def perform(token, id, process_id, payload, batch_id, batch_callback, interruption, advanced)
+      def perform(token, id, process_id, payload, batch_id, batch_callback, interruption)
         outcome, error = :failed, killed
-        outcome, error, retry_row = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced) }
+        outcome, error, retry_row = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption) }
       ensure
         finish(token, id, process_id, outcome, error, retry_row)
         @unsettled_batches[batch_id] = true if batch_id && !batch_callback
@@ -275,7 +275,7 @@ module SteamQueue
         OpenTransactions.reset_roles
         outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
         # Its transactions were rolled back without an error
-        outcome, error = :failed, killed if Thread.current.status == "aborting" && outcome != :failed
+        outcome, error = :failed, killed if Pool.killed? && outcome != :failed
         # A job that fails is kept, so it must not be retried too
         [ outcome, error, (execution.retry_row unless outcome == :failed) ]
       end

@@ -11,7 +11,7 @@ An Active Job backend for PostgreSQL that lives in your application's database.
 - **Concurrency limits** by key, with dynamic limits. A blocked job isn't picked up until it has a slot.
 - **Threads or fibers.**
 - **Batches** that enqueue other jobs when they finish.
-- **Continuations that survive `kill -9`**, with their progress committed in your own transactions.
+- **Continuations that keep their progress** even if their worker is killed.
 - **Recurring jobs that aren't lost** if no worker was running when they were due.
 - **No extra processes.** A single process is enough. Any worker schedules, unblocks, and recovers the jobs of dead workers.
 
@@ -111,7 +111,7 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
 
-With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of a job is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back.
+With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of a job is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back. If it waits for the commit of that transaction, as below, the job fails.
 
 Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
 
@@ -177,7 +177,7 @@ Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless
 
 ## Continuations
 
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted when the worker stops and resumed by another one. Their progress is also saved each time a step ends or its cursor advances, so if the worker dies they resume from there.
+[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted at their next checkpoint when the worker stops, and resumed by another one. Their progress is also saved at every checkpoint, and each time a step ends or its cursor advances. If the worker dies, or stops without waiting for the next checkpoint, they fail like [any other job](#interrupted-jobs), and go on from there when they're retried.
 
 Advance the cursor after the changes of each item:
 
@@ -191,6 +191,8 @@ end
 ```
 
 Only the item that was cut off halfway can be repeated, so use continuations for jobs whose steps and items can be. A step can't run, nor its cursor advance, inside a transaction: the progress could be saved without the changes, or the other way around, so it raises `ActiveJob::Continuation::CheckpointError`.
+
+Inside `Async`, the progress is saved from any task, but only the fiber of the job can be interrupted: call `step.checkpoint!` there from time to time.
 
 ## Recurring jobs
 
@@ -244,7 +246,7 @@ end
 - How long a worker waits for its jobs before it stops is the [`shutdown_timeout`](#stopping).
 - A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).
 - The job keeps its concurrency slot until a worker of its queue handles the error.
-- [Continuations](#continuations) that advanced since they last started are resumed without a `retry_on`, as Active Job does with any other error, up to the third worker in a row that dies with them. Set `self.resume_errors_after_advancing = false` to turn it off.
+- [Continuations](#continuations) need a `retry_on` too, but they don't start over.
 
 ## History
 

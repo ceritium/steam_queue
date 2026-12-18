@@ -4,6 +4,9 @@ module SteamQueue
     # A job killed the thread that runs all of them
     class Died < StandardError; end
 
+    # A thread that a job killed can go on, if something else is raised while it dies
+    def self.killed? = Thread.current.status == "aborting"
+
     attr_reader :size
 
     def initialize(size, &on_free)

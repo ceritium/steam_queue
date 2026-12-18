@@ -137,7 +137,7 @@ module SteamQueue
     def retry!
       transaction do
         jobs.failed.update_all("state = CASE WHEN key IS NULL THEN #{Job.states[:ready]} ELSE #{Job.states[:arriving]} END, error = NULL, " \
-          "interruption = NULL, interrupted_by = NULL, crashes = 0, advanced = false")
+          "interruption = NULL, interrupted_by = NULL, crashes = 0")
           .tap { |retried| reopen if retried.positive? }
       end
     end

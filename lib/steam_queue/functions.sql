@@ -142,7 +142,7 @@ END $$;
 -- A range instead of queue = q, because only the index by queue can return it in order. With =, the planner can choose
 -- the other one, and scan all the jobs of the other queues.
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n int, after_priorities int[], after_ids bigint[], granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean, queue varchar)
+  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, queue varchar)
   LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 #variable_conflict use_column
 DECLARE ids bigint[] := '{}'; missing int; star int := array_position(qs, '*');
@@ -180,14 +180,14 @@ BEGIN
   RETURN QUERY
     WITH claimed AS (
       UPDATE steam_queue_jobs SET state = 3, process_id = p, started_at = clock_timestamp() WHERE id = ANY(ids)
-      RETURNING id, payload, batch_id, batch_callback, priority, interruption, advanced, queue)
+      RETURNING id, payload, batch_id, batch_callback, priority, interruption, queue)
     SELECT * FROM claimed ORDER BY array_position(ids, id);
 END $$;
 
 -- For the workers with version 1, during a deploy
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_priority int, after_id bigint, granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, advanced boolean) LANGUAGE sql AS $$
-  SELECT id, payload, batch_id, batch_callback, priority, interruption, advanced FROM steam_queue_claim(p, qs, array_fill(0, ARRAY[cardinality(qs)]), n,
+  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint) LANGUAGE sql AS $$
+  SELECT id, payload, batch_id, batch_callback, priority, interruption FROM steam_queue_claim(p, qs, array_fill(0, ARRAY[cardinality(qs)]), n,
     array_fill(after_priority, ARRAY[cardinality(qs)]), array_fill(after_id, ARRAY[cardinality(qs)]), granted)
 $$;
 

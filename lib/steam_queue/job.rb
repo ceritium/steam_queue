@@ -12,7 +12,7 @@ module SteamQueue
     # Deleting a job that holds a slot would leave the jobs blocked behind it waiting
     before_destroy { throw :abort if lock!.running? || (ready? && key) }
 
-    NOT_INTERRUPTED = { interruption: nil, interrupted_by: nil, crashes: 0, advanced: false }.freeze
+    NOT_INTERRUPTED = { interruption: nil, interrupted_by: nil, crashes: 0 }.freeze
 
     class << self
       # Only inserts: taking a lock on the key here would hold it until the caller's transaction ends.
@@ -71,29 +71,29 @@ module SteamQueue
 
       private
         def insert(active_jobs, **attributes)
-          rows = active_jobs.map { |job| attributes_for(job, **attributes) }
-          execution = Execution.current
-          if active_jobs.one? && execution&.of?(active_jobs.first)
+          running, active_jobs = active_jobs.partition(&:steam_queue_execution)
+          running.each do |job|
+            row = attributes_for(job, **attributes)
             # It's inserted later, when the job can't rescue an error anymore
-            ActiveSupport::JSON.encode(rows)
-            execution.retry_row = rows.first
-            active_jobs.first.successfully_enqueued = true
-            return 1
+            ActiveSupport::JSON.encode(row)
+            job.steam_queue_execution.retry_row = row
+            job.successfully_enqueued = true
           end
+          return running.size if active_jobs.empty?
 
+          rows = active_jobs.map { |job| attributes_for(job, **attributes) }
           ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
           active_jobs.each do |job|
             job.provider_job_id = ids.fetch(job.job_id)
             job.successfully_enqueued = true
           end
           notify(rows) if SteamQueue.listen_notify
-          active_jobs.size
+          running.size + active_jobs.size
         end
 
         def attributes_for(active_job, batch_id: nil, batch_callback: false)
           Concurrency.validate_included!(active_job.class)
-          retried = Execution.current
-          retried = nil unless retried&.of?(active_job)
+          retried = active_job.steam_queue_execution
           data = active_job.serialize
           key, limit = data["steam_queue_limit"]
           scheduled_at = active_job.scheduled_at if active_job.scheduled_at&.future?
@@ -103,7 +103,7 @@ module SteamQueue
           {
             active_job_id: active_job.job_id, queue: active_job.queue_name || "default", priority: active_job.priority || 0,
             key: key, key_limit: limit, run_at: scheduled_at, payload: data, state: initial_state(key, scheduled_at),
-            recorded_payload: recorded ? nil : data.except("arguments"), crashes: retried ? retried.crashes : 0,
+            recorded_payload: recorded ? nil : data.except("arguments"),
             batch_id: batch_id || (join_open_batch unless retried), batch_callback: batch_callback
           }
         end

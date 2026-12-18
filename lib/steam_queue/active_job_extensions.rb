@@ -2,30 +2,34 @@ require "active_support/lazy_load_hooks"
 
 module SteamQueue
   module ActiveJobExtensions
+    # The job being run has its execution, as it can use other fibers and threads
+    module Executing
+      def deserialize(...)
+        super
+        @steam_queue_execution = SteamQueue::Execution.current&.attach(self)
+      end
+
+      def steam_queue_execution # :nodoc:
+        @steam_queue_execution unless @steam_queue_execution&.ended?
+      end
+    end
+
     module Continuable
       def checkpoint!
-        steam_queue_checkpoint
+        steam_queue_execution&.checkpoint(self)
         super
       end
 
       # Active Job has the progress of a step saved when the next one starts, but there can be other code after it
       def step(...)
-        StepOutsideTransactions.check! if SteamQueue::Execution.current&.of?(self)
-        super.tap { steam_queue_checkpoint }
+        StepOutsideTransactions.check! if steam_queue_execution
+        super.tap { steam_queue_execution&.checkpoint(self) }
       end
 
       private
-        def steam_queue_checkpoint
-          execution = SteamQueue::Execution.current
-          execution.checkpoint(self, advanced: continuation.advanced? || !!continuation.send(:current)&.advanced?) if execution&.of?(self)
-        end
-
         def resume_job(exception)
-          execution = SteamQueue::Execution.current
-          return super unless execution&.of?(self)
-
-          execution.resumed = true
           super
+          return unless execution = steam_queue_execution
           raise exception unless successfully_enqueued?
 
           exception.is_a?(ActiveJob::Continuation::Interrupt) ? execution.handled(:interrupted, nil) : execution.handled(:retried, exception)
@@ -51,29 +55,17 @@ module SteamQueue
     module Interruptions
       private
         def _perform_job
-          return super unless error = interruption
-
-          resume_interrupted? ? resume_job(error) : raise(error, error.message, [])
+          error = steam_queue_execution&.interruption
+          error ? raise(error, error.message, []) : super
         end
 
         # A retry_on for the error of its arguments, even as the cause of another, would repeat the job
         def deserialize_arguments_if_needed
           super
         rescue
-          error = interruption
-          raise if error.nil? || resume_interrupted?
+          raise unless error = steam_queue_execution&.interruption
 
           raise error, error.message, [], cause: nil
-        end
-
-        def interruption
-          execution = SteamQueue::Execution.current
-          execution.interruption if execution&.of?(self)
-        end
-
-        # What Active Job does with any other error
-        def resume_interrupted?
-          SteamQueue::Execution.current.interrupted_after_advancing? && is_a?(ActiveJob::Continuable) && resume_errors_after_advancing?
         end
     end
 
@@ -104,8 +96,7 @@ module SteamQueue
 
     HANDLED.each do |event, outcome|
       ActiveSupport::Notifications.subscribe(event) do |*, payload|
-        execution = SteamQueue::Execution.current
-        next unless execution&.of?(payload[:job])
+        next unless execution = payload[:job].steam_queue_execution
 
         # A callback of the job can abort the retry, and the job would be lost
         if outcome == :retried && !payload[:job].successfully_enqueued?
@@ -119,6 +110,7 @@ module SteamQueue
 end
 
 ActiveSupport.on_load(:active_job) do
+  prepend SteamQueue::ActiveJobExtensions::Executing
   prepend SteamQueue::ActiveJobExtensions::Enqueuing
   prepend SteamQueue::ActiveJobExtensions::Interruptions
 end

@@ -6,7 +6,7 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "86ce6160bf78c973" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "9433c79d8977e85b" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 
@@ -109,7 +109,7 @@ class UpgradeTest < SteamQueue::TestCase
     claim = ->(queues) { Job.lease_connection.select_rows("SELECT * FROM steam_queue_claim(#{process_id}, ARRAY[#{queues}]::text[], 5, -2147483648, 0, ARRAY[NULL]::bigint[])") }
     rows = claim.("'default', 'low'")
     assert_equal [ 2, 1 ], rows.map(&:first)
-    assert_equal 7, rows.first.size
+    assert_equal 6, rows.first.size
     assert_equal [ 3 ], claim.("'*'").map(&:first)
   end
 

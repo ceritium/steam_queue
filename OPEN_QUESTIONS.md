@@ -14,7 +14,7 @@ Decisions made without discussing them, and doubts to settle before a first rele
 
 ## Continuations
 
-8. **The progress is saved every time the cursor advances**, about 0.2 ms each with a local database. Should jobs with many tiny items be able to save it less often?
+8. **The progress is saved at every checkpoint**, even if it hasn't changed, which is also how a job finds out that it was given to another worker. It takes about 0.2 ms with a local database. Should jobs with many tiny items be able to save it less often?
 9. **`resume_options` waits 5 s by default** in Rails, also when a deploy interrupts the job. The job also gives up its concurrency slot meanwhile. Should an interrupted job go back to the queue at once, keeping its slot?
 10. **Advancing the cursor inside a transaction** was allowed, to apply each item exactly once, and caused most of the bugs that the reviews found. It raises now, as Rails does.
 11. **Private API of Rails.** Saving the progress overrides `checkpoint!` and `resume_job`, both undocumented. Better to propose a public hook to Rails?
@@ -33,7 +33,7 @@ Decisions made without discussing them, and doubts to settle before a first rele
 18. **The order of the queues is strict**, so the last ones can starve. Sidekiq also has weights, which here would be shuffling the list before each claim. Not needed yet.
 19. **PgBouncer** in transaction mode should work, without `LISTEN`/`NOTIFY`, but hasn't been tested.
 20. **Partitioned tables.** Not for the queue: partitioning by state would move the row to another partition in each change, which costs more than a partial index. For the history, partitions by day would delete old jobs by dropping a table. Not needed yet, as someone has to create the partitions: a worker deletes about 300,000 old jobs per second on a laptop.
-21. **Interrupted jobs fail unless they handle the error**, also when a deploy cuts them off. Solid Queue, GoodJob and Sidekiq run them again in that case. An interrupted job keeps its slot until a worker of its queue has a free thread to raise the error.
+21. **Interrupted jobs fail unless they handle the error**, also when a deploy cuts them off. Solid Queue, GoodJob and Sidekiq run them again in that case. Continuations fail too, with their progress saved: resuming them without asking was an exception with its own rules, and its own bugs. An interrupted job keeps its slot until a worker of its queue has a free thread to raise the error.
 22. **Keys are limited to 512 characters and queues to 255.** Longer ones raise when enqueueing. Should keys be looked up by a 64-bit hash, like in Solid Cache? Longer ones would fit and the indexes would be smaller, but nobody has measured by how much, and two keys with the same hash would share their limit.
 23. **`default_transaction_isolation` must be `read committed`**, PostgreSQL's default. With `repeatable read` a slot may not be handed over until the next heartbeat. Workers warn about it. Should they refuse to start?
 24. **A host that vanishes** halfway through a transaction that locks a key holds its jobs, though not those of other keys, until PostgreSQL notices: 2 hours by default (`tcp_keepalives_idle`). Workers also wait for the system's timeout if the database's host vanishes. Should the README recommend shorter ones?

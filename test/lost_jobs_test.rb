@@ -279,9 +279,9 @@ class LostJobsTest < SteamQueue::TestCase
     RepeatableJob.perform_later("a")
     3.times do |i|
       process_id = register
-      id, payload, batch_id, batch_callback, _, interruption, advanced = Job.claim(process_id, [ "*" ], 1).sole
+      id, payload, batch_id, batch_callback, _, interruption = Job.claim(process_id, [ "*" ], 1).sole
       # Handles the interruption, and dies
-      SteamQueue::Execution.new(id, process_id, payload, batch_id, batch_callback, interruption, advanced).perform if i == 1
+      SteamQueue::Execution.new(id, process_id, payload, batch_id, batch_callback, interruption).perform if i == 1
       ProcessRecord.release(process_id, crashed: true) if i < 2
       Job.finish(id, process_id) if i == 2
     end
@@ -697,6 +697,65 @@ class LostJobsTest < SteamQueue::TestCase
     end
   end
 
+  class DeferredRetryJob < ApplicationJob
+    self.enqueue_after_transaction_commit = true
+
+    def perform(rollback)
+      return Event.create!(name: "retried") if executions > 1
+
+      Event.transaction do
+        retry_job(wait: 0)
+        raise ActiveRecord::Rollback if rollback
+      end
+    end
+  end
+
+  test "a job whose retry waits for a commit fails if it's rolled back" do
+    [ true, false ].each { |rollback| DeferredRetryJob.perform_later(rollback) }
+    drain
+    assert_match(/EnqueueError/, Job.sole.error)
+    assert_equal %w[ retried ], Event.names
+  end
+
+  class RetryElsewhereJob < ApplicationJob
+    cattr_accessor :threads, :gate
+
+    def perform(how)
+      Event.create!(name: "#{how} #{executions}")
+      return if executions > 1
+
+      case how
+      when "fiber" then Async { retry_job(wait: 0) }.wait
+      when "thread" then Thread.new { retry_job(wait: 0) }.join
+      when "bulk" then ActiveJob.perform_all_later(self, RecordJob.new("other"))
+      when "late" then threads << Thread.new { gate.pop; retry_job(wait: 0) }
+      end
+      raise Exception, "failed" if how == "bulk"
+    end
+  end
+
+  test "a job that retries itself in another fiber or thread, or with others, is retried when it ends" do
+    %w[ fiber thread ].each { |how| RetryElsewhereJob.perform_later(how) }
+    stub(Job, :insert_all!, ->(*, **) { flunk "It was enqueued before the job ended" }) { drain(fibers: 2) }
+    assert_equal [ "fiber 1", "fiber 2", "thread 1", "thread 2" ], Event.names.sort
+    Event.delete_all
+
+    RetryElsewhereJob.perform_later("bulk")
+    drain
+    assert_equal [ "bulk 1", "other" ], Event.names
+    assert_equal %w[ failed ], states
+  end
+
+  test "a job that is retried once it has ended isn't lost" do
+    RetryElsewhereJob.threads, RetryElsewhereJob.gate = [], Thread::Queue.new
+    RetryElsewhereJob.perform_later("late")
+    drain
+    RetryElsewhereJob.gate << true
+    RetryElsewhereJob.threads.each(&:join)
+    drain
+    assert_equal [ "late 1", "late 2" ], Event.names
+  end
+
   class DyingThreadJob < ApplicationJob
     def perform(goes_on)
       Thread.exit
@@ -712,6 +771,16 @@ class LostJobsTest < SteamQueue::TestCase
     3.times { |item| InsertJob.perform_later(item.to_s) }
     with_worker(threads: 1) { wait_until { Job.count == 2 && Job.failed.count == 2 } }
     assert_equal %w[ 0 1 2 ], Event.names
+  end
+
+  test "nor the one of a fiber worker, which stops" do
+    [ true, false ].each do |goes_on|
+      DyingThreadJob.perform_later(goes_on)
+      worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02)
+      assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+      assert_equal %w[ failed ], states
+      Job.delete_all
+    end
   end
 
   class InsertJob < ApplicationJob

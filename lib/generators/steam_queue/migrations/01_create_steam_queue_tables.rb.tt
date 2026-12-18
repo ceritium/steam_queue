@@ -13,8 +13,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.integer :interruption, limit: 2
       t.bigint :interrupted_by
       t.integer :crashes, null: false, default: 0
-      # Whether its continuation advanced in this execution
-      t.boolean :advanced, null: false, default: false
       t.bigint :batch_id
       t.boolean :batch_callback, null: false, default: false
       t.timestamptz :run_at

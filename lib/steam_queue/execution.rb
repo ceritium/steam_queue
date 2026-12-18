@@ -6,8 +6,6 @@ module SteamQueue
 
     # Whether the job left a transaction open
     attr_accessor :left_open
-    # Whether a continuation is resumed, instead of retried as the job says
-    attr_writer :resumed
     attr_reader :id, :process_id, :batch_id, :batch_callback, :outcome, :error
     # The row of the retry of this job. It's inserted when the job finishes, in the same transaction, so there are never two
     # copies of it. Nor if it's retried twice: the last one counts.
@@ -17,7 +15,7 @@ module SteamQueue
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution]
     end
 
-    def initialize(id, process_id, payload, batch_id = nil, batch_callback = false, interruption = nil, advanced = false)
+    def initialize(id, process_id, payload, batch_id = nil, batch_callback = false, interruption = nil)
       @id = id
       @process_id = process_id
       # Not ActiveSupport::JSON, which can turn the strings that look like dates into times
@@ -25,9 +23,15 @@ module SteamQueue
       @batch_id = batch_id
       @batch_callback = batch_callback
       @interruption = interruption
-      @interrupted_after_advancing = advanced
-      @saved = @data["continuation"]
       @outcome = :succeeded
+    end
+
+    # Called by each job that is loaded. Returns nil if it isn't the one being run, or a copy.
+    def attach(active_job)
+      return unless active_job.job_id == @data["job_id"]
+
+      @active_job ||= active_job
+      self
     end
 
     # For the errors that Active Job handles, which don't reach the worker
@@ -38,17 +42,16 @@ module SteamQueue
       @outcome, @error = outcome, error
     end
 
-    # Those of a continuation that kills each worker that resumes it, which fails at the third one
-    def crashes
-      @resumed && interruption.is_a?(WorkerDied) ? Job.where(id: id).pick(:crashes).to_i : 0
-    end
-
     def perform
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = self
       ActiveJob::Base.execute(@data.merge("provider_job_id" => id))
+      raise ActiveJob::EnqueueError, "Its retry was rolled back with the transaction that enqueued it" if retry_lost?
     ensure
+      @ended = true
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = nil
     end
+
+    def ended? = @ended
 
     # The error of the previous execution, if it was cut off
     def interruption
@@ -58,29 +61,28 @@ module SteamQueue
       end
     end
 
-    def interrupted_after_advancing? = @interrupted_after_advancing
-
-    def of?(active_job)
-      active_job.job_id == @data["job_id"]
-    end
-
-    # Saves the progress of a continuable job, so that another worker can resume it if this one dies
-    def checkpoint(active_job, advanced:)
+    # Saves the progress of a continuable job, in case its worker dies
+    def checkpoint(active_job)
       # Active Record rolls the transactions of a thread that is being killed back, without an error
-      raise Lost, "The thread of job #{id} was killed" if Thread.current.status == "aborting"
+      lost!("The thread of job #{id} was killed") if Pool.killed?
 
-      progress = active_job.continuation.to_h
-      return if progress == @saved
-
-      data = @data.merge("continuation" => progress, "resumptions" => active_job.resumptions)
+      data = @data.merge("continuation" => active_job.continuation.to_h, "resumptions" => active_job.resumptions)
       updated = Job.writing do
         # See steam_queue_finish for the "+ 0"
-        Job.where(id: id, process_id: process_id).where("state + 0 = ?", Job.states[:running]).update_all(payload: data, advanced: advanced)
+        Job.where(id: id, process_id: process_id).where("state + 0 = ?", Job.states[:running]).update_all(payload: data)
       end
-      raise Lost, "Job #{id} was given to another worker" if updated.zero?
-
-      # The job can change the cursor in place
-      @saved = progress.deep_dup
+      lost!("Job #{id} was given to another worker") if updated.zero?
     end
+
+    private
+      # Async stops the whole worker if a child task of the job raises anything but a StandardError
+      def lost!(message)
+        raise Execution.current == self ? Lost : ActiveJob::Continuation::CheckpointError, message
+      end
+
+      # With enqueue_after_transaction_commit = true. The job would be deleted as retried.
+      def retry_lost?
+        outcome.in?(%i[ retried interrupted ]) && retry_row.nil? && @active_job.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
+      end
   end
 end

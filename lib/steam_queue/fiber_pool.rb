@@ -13,7 +13,15 @@ module SteamQueue
       @threads.first.name = "steam_queue-reactor"
     end
 
+    def dead? = super || (@killed && !@work.closed?)
+
     private
+      def run(block)
+        super
+      ensure
+        @killed ||= Pool.killed?
+      end
+
       def react
         Async do |task|
           while block = @work.pop
