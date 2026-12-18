@@ -7,8 +7,6 @@ module SteamQueue
     # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
     TAKEOVER_AFTER = 60
     SYNC_RETRY_INTERVAL = 10
-    # How many there are in each field of a cron until it starts over, from the last one: weekday, month, day, hour, minute, second
-    CYCLES = [ 7, 12, 1, 24, 60, 60 ]
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
@@ -82,20 +80,9 @@ module SteamQueue
         Task.new(key:, job_class:, arguments:, keywords:, options: options.slice(:queue, :priority), schedule: options[:schedule].to_s.strip)
       end
 
-      # In a cron, "every 90 minutes" is every hour, and "every 10 days" is also the 31st and the 1st. Fugit takes only the first
-      # time of "every day at 8:15 and 17:30", the hours of "every 2 hours and 30 minutes", and every hour of "every 2 hours from
-      # 8 to 18".
       def valid_schedule?(schedule)
         # Fugit would choose a random time after each run, even one later the same day
-        return false if schedule.include?("~") || schedule.match?(/every\s+\d+\s*[a-z]+\s+and\s+\d/i)
-
-        cron = Fugit.parse(schedule, multi: :fail)
-        return false unless cron.is_a?(Fugit::Cron)
-        return true if cron.original == schedule
-        return false if schedule[/every\s+(\d+)\s*(?!st|nd|rd|th)[a-z]/i, 1].to_i > 1 && !cron.original.include?("*/")
-
-        fields = cron.original.split.grep_v(/[a-z]/i).reverse
-        fields.zip(CYCLES).all? { |field, size| (every = field[/\*\/(\d+)/, 1]&.to_i).nil? || (every.positive? && (size % every).zero?) }
+        !schedule.include?("~") && Fugit.parse(schedule, multi: :fail).is_a?(Fugit::Cron)
       rescue ArgumentError
         false
       end

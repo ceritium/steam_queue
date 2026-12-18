@@ -132,14 +132,9 @@ class RecurringTest < SteamQueue::TestCase
   test "rejects invalid tasks" do
     assert_raises(ArgumentError) { recurring(schedule: "whenever") }
     assert_raises(ArgumentError) { recurring(class: "Missing") }
-    # Fugit would run these at other times
-    [ "every day at 8:15am and 5:30pm", "every 90 minutes", "every 36 hours", "every 45 minutes", "every 10 days", "every 5 months",
-      "every 18 months", "every 2 hours and 30 minutes", "every  90 minutes", "at 5pm every 2 days", "0 0~5 * * *", "every 2 hours from 8am to 6pm", "from 8am to 6pm every 2 hours",
-      "every 2 hours from 8am to 6pm Europe/Madrid" ].each do |schedule|
-      assert_raises(ArgumentError, schedule) { recurring(schedule:) }
-    end
-    [ "every day at 9am and 5pm", "every 30 minutes", "every 1 day", "every 3 months", "*/10 * * * *", "every 15 minutes from monday to friday", "every 2 hours Europe/Madrid",
-      "every 1 hour from 8am to 6pm", "every 30 minutes from 8am to 6pm", "every 15th of the month", "@daily" ].each { |schedule| recurring(schedule:) }
+    # Several crons, and random times
+    [ "every day at 8:15am and 5:30pm", "0 0~5 * * *" ].each { |schedule| assert_raises(ArgumentError, schedule) { recurring(schedule:) } }
+    [ "every day at 9am and 5pm", "every 15 minutes starting at minute 5", "every 90 minutes", "every 2 hours Europe/Madrid", "@daily" ].each { |schedule| recurring(schedule:) }
   end
 
   test "a task that can't be enqueued doesn't keep the worker from starting" do

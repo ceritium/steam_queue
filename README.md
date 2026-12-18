@@ -147,7 +147,7 @@ production:
     schedule: every day at 3am
 ```
 
-Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own. A time that the clock skips when it changes to summer time isn't run that day, and one that it repeats when it changes back is run once, unless the task runs every hour. Intervals must fit evenly in a minute, an hour, a day or a year: `every 45 minutes` or `every 10 days` raise, as a cron would start over at the next hour or month.
+Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the application's time zone unless they have their own. A time that the clock skips when it changes to summer time isn't run that day, and one that it repeats when it changes back is run once, unless the task runs every hour. It turns phrases into a cron, which can't express all of them: `every 90 minutes` runs every hour. For anything unusual, write the cron yourself.
 
 The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back. If workers have different schedules for a task, the last one to start decides.
 
