@@ -376,18 +376,6 @@ class LostJobsTest < SteamQueue::TestCase
     thread.join
   end
 
-  test "a job whose end was lost isn't run again" do
-    RecordJob.perform_later("a")
-    row = Job.sole.attributes
-    with_worker(heartbeat_interval: 0.3, alive_threshold: 2) do |worker|
-      wait_until { Event.any? && Job.none? }
-      Job.insert!(row.merge("state" => "running", "process_id" => worker.process_id, "started_at" => Time.current))
-      wait_until(5) { Job.failed.any? }
-    end
-    assert_equal 1, Event.count
-    assert_match(/WorkerDied/, Job.sole.error)
-  end
-
   test "a worker that missed its own heartbeats doesn't judge the others" do
     RecordJob.perform_later("a")
     other = register

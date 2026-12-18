@@ -20,6 +20,11 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **Calling `fork` without a block**, as the child goes on as if it was the worker. Use a block, or `exit!`.
 - **Calling `connecting_to`**, which Rails advises against: the next jobs of the thread use the same role. `connected_to` with a block is fine.
 - **Opening a transaction with SQL (`BEGIN`) and rescuing a `Timeout` that cuts off one of its queries.** It's rolled back, and the job counts as succeeded. Use `transaction`.
+- **Leaving another `search_path`, if the tables of the queue are in that schema too**, e.g. with Apartment and `switch!`. The job is finished in the wrong tables, so it's run again every 10 seconds. `switch` with a block is fine.
+
+## Failover
+
+- **A job can run again after a failover to an asynchronous replica** that didn't have its end yet. For the worker, it's a job that it claimed and never started. It doesn't happen with synchronous replicas.
 
 ## Active Record
 

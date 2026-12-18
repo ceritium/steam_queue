@@ -46,9 +46,6 @@ module SteamQueue
       @wake = Thread::Queue.new
       @granted = Thread::Queue.new
       @granted_ids = []
-      # The ids of the jobs that ended since the last heartbeat, and since the one before
-      @finished = []
-      @finished_before = []
       @running = Concurrent::Map.new
       @pool = (fibers ? FiberPool : ThreadPool).new(fibers || threads || DEFAULT_THREADS) { @wake << true }
     end
@@ -244,7 +241,6 @@ module SteamQueue
         outcome, error, retry_row = execute { Execution.new(id, payload, interruption) }
       ensure
         finish(token, id, process_id, outcome, error, retry_row)
-        @finished << id
         # Not if it couldn't finish, or it would be taken for a lost claim and run again
         @running.delete_pair([ process_id, id ], token)
       end
@@ -324,16 +320,7 @@ module SteamQueue
         heartbeat = ProcessRecord.where(id: @process_id).pick(Arel.sql("last_heartbeat_at::text"))
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
         lost = Job.running.where(process_id: @process_id).where.not(id: running_ids).where("started_at < ?::timestamptz", heartbeat)
-        Job.transaction do
-          ids = lost.lock("FOR UPDATE SKIP LOCKED").ids
-          next if ids.empty?
-
-          # These did run, but their end was lost, e.g. in a failover to a replica that didn't have it
-          ran = ids & (@finished + @finished_before)
-          Job.where(id: ids - ran).update_all(state: :ready, process_id: nil)
-          Job.where(id: ran).update_all(state: :ready, process_id: nil, interrupted_by: @process_id, interruption: ExecutionRecord.outcomes[:crashed])
-        end
-        @finished_before, @finished = @finished, []
+        Job.where(id: lost.lock("FOR UPDATE SKIP LOCKED").select(:id)).update_all(state: :ready, process_id: nil)
       end
 
       def enqueue_recurring
