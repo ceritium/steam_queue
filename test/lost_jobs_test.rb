@@ -388,22 +388,6 @@ class LostJobsTest < SteamQueue::TestCase
     assert_match(/WorkerDied/, Job.sole.error)
   end
 
-  class ReadingJob < ApplicationJob
-    retry_on(RuntimeError, wait: 0) { }
-
-    def perform
-      ActiveRecord::Base.connecting_to(role: ActiveRecord.reading_role, prevent_writes: true)
-      raise "boom"
-    end
-  end
-
-  test "a job can't leave its thread in another role" do
-    ReadingJob.perform_later
-    RecordJob.perform_later("a")
-    with_worker(threads: 1) { wait_until { Job.none? } }
-    assert_equal 1, Event.count
-  end
-
   test "a worker that missed its own heartbeats doesn't judge the others" do
     RecordJob.perform_later("a")
     other = register
@@ -496,65 +480,6 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = 4.times { ActiveRecord::Base.with_connection { |connection| connection.execute("SELECT pg_sleep(0.3)") } }
   end
 
-  test "a transaction isn't forgotten if the connection drops again while it connects" do
-    connection = Event.lease_connection
-    connection.disconnect!
-    drops = 1
-    connection.define_singleton_method(:configure_connection) do
-      raise ActiveRecord::ConnectionFailed if (drops -= 1) >= 0
-      super()
-    end
-    Event.transaction do
-      RecordJob.perform_later("a")
-      raise ActiveRecord::Rollback
-    end
-    assert_operator drops, :<, 0
-    assert_equal 0, Job.count
-  ensure
-    connection.singleton_class.remove_method(:configure_connection)
-    ActiveRecord::Base.release_connection
-  end
-
-  test "a transaction isn't forgotten if the connection drops again while it begins" do
-    connection = Event.lease_connection
-    Event.transaction do
-      connection.materialize_transactions
-      drops = 1
-      connection.define_singleton_method(:begin_db_transaction) do
-        raise ActiveRecord::ConnectionFailed if (drops -= 1) >= 0
-        super()
-      end
-      connection.reconnect!(restore_transactions: true)
-      assert_equal(-1, drops)
-      RecordJob.perform_later("a")
-      raise ActiveRecord::Rollback
-    end
-    assert_equal 0, Job.count
-  ensure
-    connection.singleton_class.remove_method(:begin_db_transaction)
-    ActiveRecord::Base.release_connection
-  end
-
-  test "a transaction whose connection was lost isn't taken for committed" do
-    assert_raises(ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionNotEstablished) do
-      Event.transaction do
-        RecordJob.perform_later("a")
-        Event.with_connection { |connection| connection.select_value("SELECT pg_terminate_backend(pg_backend_pid())") } rescue nil
-      end
-    end
-    assert_equal 0, Job.count
-    Event.transaction { RecordJob.perform_later("b") }
-    assert_equal 1, Job.count
-  end
-
-  test "the app can end a transaction with SQL, as some migrations do" do
-    Event.transaction do
-      Event.create!(name: "a")
-      Event.with_connection { |connection| connection.execute("COMMIT") }
-    end
-    assert_equal 1, Event.count
-  end
-
   class SettingJob < ApplicationJob
     def perform(sql) = ActiveRecord::Base.with_connection { |connection| connection.execute(sql) }
   end
@@ -592,26 +517,6 @@ class LostJobsTest < SteamQueue::TestCase
       RecordJob.perform_later("b")
       wait_until { Event.count == 2 }
     end
-  end
-
-  class ForkJob < ApplicationJob
-    def perform
-      pid = fork or return
-      Process.wait(pid)
-      sleep 0.2
-      Event.create!(name: "parent")
-    end
-  end
-
-  test "the child of a job that forks doesn't finish the job" do
-    ForkJob.perform_later
-    ActiveRecord::Base.connection_handler.clear_all_connections!
-    worker = fork { SteamQueue::Worker.new.run }
-    wait_until { SteamQueue::ExecutionRecord.any? }
-    assert_equal %w[ parent ], Event.names
-    assert_equal %w[ succeeded ], SteamQueue::ExecutionRecord.pluck(:outcome)
-  ensure
-    Process.kill(:KILL, worker) && Process.wait(worker)
   end
 
   class UndoneRetryJob < ApplicationJob
@@ -720,7 +625,7 @@ class LostJobsTest < SteamQueue::TestCase
   end
 
   class StopsReactorJob < ApplicationJob
-    def perform = Async::Task.new { raise NotImplementedError }.run
+    def perform = Async { raise NotImplementedError }.wait
   end
 
   test "the jobs of a worker whose reactor stopped are released at once" do
@@ -751,35 +656,8 @@ class LostJobsTest < SteamQueue::TestCase
     MovedJob.queue_adapter = :steam_queue
   end
 
-  class ChildErrorJob < ApplicationJob
-    def perform(how)
-      case how
-      when "child" then Async { raise NotImplementedError, "in a child task" }.wait
-      when "grandchild" then Async { Async { raise NotImplementedError, "in a child task" }.wait }.wait
-      when "exit" then Async { exit }.wait
-      when "schedule" then Fiber.schedule { raise NotImplementedError }
-      when "reactor" then Fiber.scheduler.async { raise NotImplementedError, "in a child task" }.wait
-      when "reactor stop" then Fiber.scheduler.async { sleep }.tap(&:stop).wait
-      when "stop" then Async { sleep }.tap(&:stop).wait
-      end
-    end
-  end
-
   class SleepingJob < ApplicationJob
     def perform = (sleep 0.3; Event.create!(name: "slept"))
-  end
-
-  test "any error in a child task of a job fails only that job" do
-    2.times { SleepingJob.perform_later }
-    [ "child", "grandchild", "exit", "reactor", "stop", "reactor stop", "schedule" ].each { |how| ChildErrorJob.perform_later(how) }
-    drain(fibers: 9)
-    assert_equal %w[ slept slept ], Event.names
-    assert_equal 4, Job.count
-    child, grandchild, exited, reactor = Job.order(:id).pluck(:error)
-    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, child)
-    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, grandchild)
-    assert_match(/SystemExit/, exited)
-    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, reactor)
   end
 
   test "a job that is retried once it has ended isn't lost" do
@@ -790,55 +668,6 @@ class LostJobsTest < SteamQueue::TestCase
     RetryElsewhereJob.threads.each(&:join)
     drain
     assert_equal [ "late 1", "late 2" ], Event.names
-  end
-
-  class DyingThreadJob < ApplicationJob
-    def perform(goes_on)
-      Thread.exit
-    ensure
-      # Either way the thread isn't killed in the end
-      Event.create!(name: "rolled back")
-      goes_on ? (return) : raise("boom")
-    end
-  end
-
-  test "a job that kills its thread fails, and the thread isn't used again even if it goes on" do
-    [ true, false ].each { |goes_on| DyingThreadJob.perform_later(goes_on) }
-    3.times { |item| InsertJob.perform_later(item.to_s) }
-    with_worker(threads: 1) { wait_until { Job.count == 2 && Job.failed.count == 2 } }
-    assert_equal %w[ 0 1 2 ], Event.names
-  end
-
-  test "nor the one of a fiber worker, which stops" do
-    [ true, false ].each do |goes_on|
-      DyingThreadJob.perform_later(goes_on)
-      worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02)
-      assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
-      assert_equal %w[ failed ], states
-      Job.delete_all
-    end
-  end
-
-  class InsertJob < ApplicationJob
-    def perform(name) = Event.transaction { Event.create!(name: name) }
-  end
-
-  class RescuedTimeoutJob < ApplicationJob
-    def perform(manually)
-      Event.with_connection do |connection|
-        connection.execute("BEGIN") if manually
-        Event.insert_all!([ { name: "a" } ])
-        Timeout.timeout(0.1) { connection.execute("SELECT pg_sleep(1)") }
-      end
-    rescue Timeout::Error
-    end
-  end
-
-  test "a query that is cut off inside a transaction left open is noticed" do
-    [ true, false ].each { |manually| RescuedTimeoutJob.perform_later(manually) }
-    drain
-    assert_match(/LeftOpen/, Job.sole.error)
-    assert_equal %w[ a ], Event.names
   end
 
   class SlowToEnqueueJob < ApplicationJob

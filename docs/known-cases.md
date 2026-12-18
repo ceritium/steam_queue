@@ -6,11 +6,23 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 
 - **A schedule can run at other times than its phrase says.** Any that [Fugit](https://github.com/floraison/fugit) turns into one cron is accepted, as in Solid Queue and GoodJob. `every 90 minutes` and `every 2 hours from 8am to 6pm` run every hour, and `every 10 days` also runs on the 31st and the 1st. It's up to whoever writes the schedule, who can always write the cron. Guessing from the phrase also rejected correct ones. Only random times (`~`) and phrases that need several crons raise.
 - **`every 5 minutes at 8am` raises a `NoMethodError`** that doesn't name the task. It comes from Fugit, and the worker doesn't start, as with any other invalid schedule.
+- **Fugit also decides what happens when the clock changes.** A daily task can run twice on the night that repeats its hour. In zones that change at midnight, like those of Chile, Cuba or Lebanon, a weekly run can be skipped, and a monthly one at midnight can wait, with an error, until the change. Our own calculation avoided it, but took more code than it was worth.
 
 ## Fiber workers
 
-- **A job can still stop the reactor, and its worker with it**, with an error that isn't a `StandardError` in an `Async` or `Sync` block inside a plain fiber, such as an `Enumerator` read with `next`. No job is lost nor repeated: those running are interrupted. Preventing it means patching `Async::Task` for the whole process.
+- **A job can stop the reactor, and its worker with it**, if a task that it starts with `Async` or `Fiber.schedule` raises something that isn't a `StandardError`, like `NotImplementedError`. No job is lost nor repeated: those running are interrupted.
 - **When the reactor stops, some of its jobs fail with `Async::Cancel`** instead of `SteamQueue::Interrupted`, so a `retry_on` for the latter doesn't retry them. They stay in `SteamQueue::Job.failed`.
+
+## Mistakes of a job that affect others
+
+- **Killing its thread and avoiding that it dies**, e.g. with a `return` in an `ensure`. Active Record rolls back the transactions of the next jobs of that thread. With a plain `Thread.exit` only that job fails.
+- **Calling `fork` without a block**, as the child goes on as if it was the worker. Use a block, or `exit!`.
+- **Calling `connecting_to`**, which Rails advises against: the next jobs of the thread use the same role. `connected_to` with a block is fine.
+- **Opening a transaction with SQL (`BEGIN`) and rescuing a `Timeout` that cuts off one of its queries.** It's rolled back, and the job counts as succeeded. Use `transaction`.
+
+## Active Record
+
+- **Two bugs of Rails can lose an open transaction** if its connection drops: if it drops again while it reconnects, the rest is committed query by query; and if the error is rescued inside the transaction, it seems committed. They affect any app, with or without this gem. Rails has fixed them, but hasn't released it.
 
 ## Active Job
 

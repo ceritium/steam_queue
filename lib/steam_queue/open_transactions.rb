@@ -20,8 +20,8 @@ module SteamQueue
         return connection.disconnect! if raw.finished?
         return if raw.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
 
-        # A query that a Timeout cut off isn't a transaction, but it can be inside of one
-        cut_off = raw.transaction_status == PG::PQTRANS_ACTIVE && !connection.transaction_open? && !inside_transaction?(raw)
+        # A query that a Timeout cut off isn't a transaction
+        cut_off = raw.transaction_status == PG::PQTRANS_ACTIVE && !connection.transaction_open?
         connection.disconnect!
         return if cut_off
 
@@ -37,20 +37,6 @@ module SteamQueue
         end
         pools.any?
       end
-
-      # A job can change the role or the shard of its thread with connecting_to, which has no block
-      def reset_roles
-        ActiveRecord::Base.connected_to_stack.clear
-      end
-
-      private
-        def inside_transaction?(raw)
-          raw.cancel
-          raw.block(1) && raw.discard_results
-          raw.transaction_status.in?([ PG::PQTRANS_INTRANS, PG::PQTRANS_INERROR ])
-        rescue PG::Error
-          false
-        end
     end
   end
 end

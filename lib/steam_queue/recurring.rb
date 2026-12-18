@@ -144,28 +144,9 @@ module SteamQueue
 
       def next_time(schedule, from)
         cron = Fugit.parse(schedule.strip)
-        zone = cron.timezone || (Time.zone || Time.find_zone!("UTC")).tzinfo
-        # Fugit skips days and runs when the clock changes, so it's given the local time as if it was UTC, which never does
-        cron = Fugit::Cron.parse("#{cron.original.delete_suffix(cron.zone.to_s)} UTC")
-
-        period = zone.period_for(from)
-        loop do
-          time = cron.next_time((from + period.observed_utc_offset).utc).to_t - period.observed_utc_offset
-          change = period.end_transition&.at&.to_time
-          if change && time >= change
-            from, period = change - 1, zone.period_for(change)
-          elsif cron.hours && repeated?(time, zone)
-            from = time
-          else
-            return time
-          end
-        end
-      end
-
-      # Whether it's in the hour that the clock repeats at the end of summer time, for the second time
-      def repeated?(time, zone)
-        offset = zone.period_for(time).observed_utc_offset
-        zone.periods_for_local((time + offset).utc).any? { |period| period.observed_utc_offset > offset }
+        # Fugit would take the time zone of the environment before the app's
+        cron = Fugit.parse("#{cron.original} #{Time.zone&.tzinfo&.name || "UTC"}") unless cron.timezone
+        cron.next_time(from.utc).to_t
       end
   end
 end

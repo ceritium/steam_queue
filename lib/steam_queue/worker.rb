@@ -252,7 +252,6 @@ module SteamQueue
       def killed = ThreadKilled.new("The job killed the thread that ran it")
 
       def execute
-        pid = ::Process.pid
         begin
           execution = yield
           execution.perform
@@ -261,14 +260,8 @@ module SteamQueue
           outcome = :failed
         end
 
-        # The child of a job that called fork without a block, which would finish the job of its parent
-        ::Process.exit!(error.is_a?(SystemExit) ? error.status : error.nil?) if ::Process.pid != pid
-
         left_open = OpenTransactions.discard || execution&.left_open
-        OpenTransactions.reset_roles
         outcome, error = :failed, OpenTransactions::LeftOpen.new if left_open && outcome != :failed
-        # Its transactions were rolled back without an error
-        outcome, error = :failed, killed if Pool.killed? && outcome != :failed
         # A job that fails is kept, so it must not be retried too
         [ outcome, error, (execution.retry_row unless outcome == :failed) ]
       end

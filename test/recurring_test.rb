@@ -74,33 +74,9 @@ class RecurringTest < SteamQueue::TestCase
     end
   end
 
-  # The runs since a time, if they're enqueued some seconds late
-  def runs(schedule, from, count, late: 0)
-    time = Time.utc(*from)
-    Array.new(count) { (time = recurring.send(:next_time, schedule, time)).utc.strftime("%d %H:%M").tap { time += late } }
-  end
-
-  test "a time that the clock repeats is run once, unless the task runs every hour" do
-    [ "UTC", "America/New_York", "Europe/Madrid" ].product([ 0, 0.2, 1.2, 600 ]).each do |zone, late|
-      Time.use_zone(zone) do
-        assert_equal [ "01 05:30", "02 06:30", "03 06:30" ], runs("every day at 1:30am America/New_York", [ 2026, 10, 31, 12 ], 3, late:)
-        assert_equal [ "25 00:30", "26 01:30" ], runs("30 2 * * * Europe/Madrid", [ 2026, 10, 24, 12 ], 2, late:)
-        assert_equal [ "01 04:00", "01 05:00", "01 06:00", "01 07:00" ], runs("0 * * * * America/New_York", [ 2026, 11, 1, 3, 30 ], 4, late:)
-        assert_equal [ "07 07:30", "09 06:30" ], runs("30 2 * * * America/New_York", [ 2026, 3, 7, 0 ], 2, late:)
-      end
-    end
-    # The 7th has no midnight
-    assert_equal [ "31 07:00", "07 06:00", "14 06:00" ], runs("every sunday at 3am America/Santiago", [ 2025, 8, 30 ], 3)
-    assert_equal [ "07 04:00", "07 04:30" ], runs("*/30 * * * 0 America/Santiago", [ 2025, 9, 6 ], 2)
-    # The 1st has two
-    assert_equal [ "01 04:00", "01 05:00" ], runs("0 0 1 * * America/Havana", [ 2020, 10, 15 ], 2)
-    # With the same time in UTC as the run in its zone
-    assert_equal [ "01 07:00" ], runs("0 2 * * * America/New_York", [ 2026, 11, 1, 2 ], 1)
-  end
-
   test "the time zone of the environment doesn't replace the application's" do
     original, ENV["TZ"] = ENV["TZ"], "Asia/Tokyo"
-    Time.use_zone("Europe/Madrid") { assert_equal [ "15 02:00" ], runs("every day at 4am", [ 2026, 7, 15 ], 1) }
+    Time.use_zone("Europe/Madrid") { assert_equal Time.utc(2026, 7, 15, 2), recurring.send(:next_time, "every day at 4am", Time.utc(2026, 7, 15)) }
   ensure
     ENV["TZ"] = original
   end

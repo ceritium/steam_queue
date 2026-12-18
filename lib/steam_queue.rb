@@ -4,7 +4,6 @@ require "active_support/core_ext/integer/time"
 require "steam_queue/version"
 require "steam_queue/concurrency"
 require "steam_queue/active_job_extensions"
-require "steam_queue/reconnection"
 require "active_job/queue_adapters/steam_queue_adapter"
 
 module SteamQueue

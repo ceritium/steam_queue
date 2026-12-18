@@ -8,7 +8,7 @@ class RandomTest < SteamQueue::TestCase
   class Fatal < Exception; end
 
   # What the jobs can fail with. Anything else would be a bug. Async cancels the jobs of a thread that another one kills.
-  EXPECTED = /\A(RandomTest::(Boom|Fatal)|Timeout::|(RuntimeError: )?NotImplementedError|ActiveRecord::|Async::Cancel|SteamQueue::Worker)/
+  EXPECTED = /\A(RandomTest::(Boom|Fatal)|Timeout::|NotImplementedError|ActiveRecord::|Async::Cancel|SteamQueue::Worker)/
 
   # A commit that is done, but whose response is lost
   module LostCommits
@@ -69,17 +69,8 @@ class RandomTest < SteamQueue::TestCase
         when 6 then raise Timeout::Error
         when 7 then raise Fatal
         when 8 then Async { raise NotImplementedError }.wait
-        when 9 then kill_thread
+        when 9 then Thread.exit
         end
-      end
-
-      # The thread can go on, if something else happens while it dies
-      def kill_thread
-        how = rand(3)
-        Thread.exit
-      ensure
-        raise Boom if how == 1
-        return if how == 2
       end
   end
 

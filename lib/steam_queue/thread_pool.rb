@@ -10,7 +10,6 @@ module SteamQueue
           Thread.current.name = "steam_queue-#{index}"
           while block = @work.pop
             run(block)
-            break if Pool.killed?
           end
         ensure
           # A job killed it
