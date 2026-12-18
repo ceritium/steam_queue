@@ -89,22 +89,15 @@ module SteamQueue
 
       def sync_task(task, now)
         record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
-        return if placed?(record, task, now)
+        return if record.schedule == task.schedule
 
         record.with_lock do
-          # The first one may be old, if it waited for something
-          now = Functions.call("clock_timestamp()")
-          next if placed?(record, task, now)
+          next if record.schedule == task.schedule
 
           perform_later(task) if due.exists?(key: task.key)
-          schedule(record, task.schedule, now).save!
+          # Not the time given, which is old if it waited for the lock
+          schedule(record, task.schedule, Functions.call("clock_timestamp()")).save!
         end
-      end
-
-      # If the database's clock was ahead, the next run can be too far away. Not if it's the second one from now, as the first
-      # one may have just run.
-      def placed?(record, task, now)
-        record.schedule == task.schedule && record.next_run_at <= next_time(task.schedule, next_time(task.schedule, now))
       end
 
       def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)

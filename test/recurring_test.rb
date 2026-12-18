@@ -81,18 +81,6 @@ class RecurringTest < SteamQueue::TestCase
     ENV["TZ"] = original
   end
 
-  test "a next run given while the database's clock was ahead is corrected" do
-    recurring(schedule: "0 3 * * *").sync
-    second = SteamQueue::Recurring::Record.sole.next_run_at + 1.day
-    # The first one may have just run
-    SteamQueue::Recurring::Record.update_all(next_run_at: second)
-    recurring(schedule: "0 3 * * *").sync
-    assert_equal second, SteamQueue::Recurring::Record.sole.next_run_at
-    SteamQueue::Recurring::Record.update_all(next_run_at: second + 10.days)
-    recurring(schedule: "0 3 * * *").sync
-    assert_operator SteamQueue::Recurring::Record.sole.next_run_at, :<, second
-  end
-
   test "a schedule can be a block of YAML" do
     recurring(schedule: "0 3 * * *\n").tap(&:sync).tap { miss_runs }.enqueue_due
     assert_equal 1, Job.count

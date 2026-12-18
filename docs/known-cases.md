@@ -7,6 +7,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **A schedule can run at other times than its phrase says.** Any that [Fugit](https://github.com/floraison/fugit) turns into one cron is accepted, as in Solid Queue and GoodJob. `every 90 minutes` and `every 2 hours from 8am to 6pm` run every hour, and `every 10 days` also runs on the 31st and the 1st. It's up to whoever writes the schedule, who can always write the cron. Guessing from the phrase also rejected correct ones. Only random times (`~`) and phrases that need several crons raise.
 - **`every 5 minutes at 8am` raises a `NoMethodError`** that doesn't name the task. It comes from Fugit, and the worker doesn't start, as with any other invalid schedule.
 - **Fugit also decides what happens when the clock changes.** A daily task can run twice on the night that repeats its hour. In zones that change at midnight, like those of Chile, Cuba or Lebanon, a weekly run can be skipped, and a monthly one at midnight can wait, with an error, until the change. Our own calculation avoided it, but took more code than it was worth.
+- **If the database's clock was ahead and is corrected, the tasks that ran meanwhile wait** until it gets to that time again, as their next run is stored. At most they're late by as much as it was ahead. Storing it is what keeps the runs missed while no worker was alive.
 
 ## Fiber workers
 
