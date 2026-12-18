@@ -703,6 +703,22 @@ class LostJobsTest < SteamQueue::TestCase
     end
   end
 
+  class ClosesConnectionJob < ApplicationJob
+    def perform = Event.with_connection { |connection| connection.raw_connection.close }
+  end
+
+  test "a job that closes its connection doesn't affect the others" do
+    errors = []
+    stub(SteamQueue, :report, ->(error) { errors << error }) do
+      ClosesConnectionJob.perform_later
+      5.times { |i| RecordJob.perform_later(i.to_s) }
+      drain(threads: 1)
+    end
+    assert_empty errors
+    assert_equal 5, Event.count
+    assert_equal 0, Job.count
+  end
+
   class StopsReactorJob < ApplicationJob
     def perform = Async::Task.new { raise NotImplementedError }.run
   end

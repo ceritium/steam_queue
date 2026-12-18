@@ -15,7 +15,10 @@ module SteamQueue
       def check(connection)
         # Not raw_connection, which changes the connection's state. This doesn't ask the server.
         raw = connection.instance_variable_get(:@raw_connection)
-        return if raw.nil? || raw.finished? || raw.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
+        return if raw.nil?
+        # Active Record doesn't notice until a query fails, and the next job would get it
+        return connection.disconnect! if raw.finished?
+        return if raw.transaction_status.in?([ PG::PQTRANS_IDLE, PG::PQTRANS_UNKNOWN ])
 
         # A query that a Timeout cut off isn't a transaction, but it can be inside of one
         cut_off = raw.transaction_status == PG::PQTRANS_ACTIVE && !connection.transaction_open? && !inside_transaction?(raw)

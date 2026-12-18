@@ -109,7 +109,7 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
 
-With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of a job is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back. If it waits for the commit of that transaction, as below, the job fails.
+With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of the job that a worker is running is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back. If it waits for the commit of that transaction, as below, the job fails.
 
 Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
 
@@ -155,7 +155,7 @@ The next run is stored in the database and advances in the transaction that enqu
 
 A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.
 
-- A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again. If a `before_enqueue` aborts the retry, it fails too.
+- A job that raises fails, unless its `retry_on` or `discard_on` handle the error. `job.retry!` enqueues it again. If a `before_enqueue` aborts the retry, or the job raises after calling `retry_job`, it fails too and isn't retried.
 - If a worker dies, or stops before a job ends, the job may have run in part, so it isn't run again. Another worker raises `SteamQueue::WorkerDied` or `SteamQueue::WorkerStopped` in its place, and it fails unless it [handles the error](#interrupted-jobs).
 - A job that leaves a transaction open fails, as its changes are rolled back.
 - Every execution is [recorded](#history), with its error.
