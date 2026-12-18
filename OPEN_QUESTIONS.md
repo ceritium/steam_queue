@@ -1,6 +1,6 @@
 # Open questions
 
-Decisions made without discussing them, and doubts to settle before a first release.
+Decisions made without discussing them, and doubts to settle before a first release. What was looked at and left as it is, is in [known cases](docs/known-cases.md).
 
 ## Left out
 
