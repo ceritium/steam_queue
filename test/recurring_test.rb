@@ -89,11 +89,11 @@ class RecurringTest < SteamQueue::TestCase
         assert_equal [ "07 07:30", "09 06:30" ], runs("30 2 * * * America/New_York", [ 2026, 3, 7, 0 ], 2, late:)
       end
     end
-    # The day of the 5th has no midnight
-    assert_equal [ "29 07:00", "05 06:00", "12 06:00" ], runs("every sunday at 3am America/Santiago", [ 2027, 8, 28 ], 3)
-    assert_equal [ "05 04:00", "05 04:30" ], runs("*/30 * * * 0 America/Santiago", [ 2027, 9, 4 ], 2)
+    # The 7th has no midnight
+    assert_equal [ "31 07:00", "07 06:00", "14 06:00" ], runs("every sunday at 3am America/Santiago", [ 2025, 8, 30 ], 3)
+    assert_equal [ "07 04:00", "07 04:30" ], runs("*/30 * * * 0 America/Santiago", [ 2025, 9, 6 ], 2)
     # The 1st has two
-    assert_equal [ "01 04:00", "01 05:00" ], runs("0 0 1 * * America/Havana", [ 2026, 10, 15 ], 2)
+    assert_equal [ "01 04:00", "01 05:00" ], runs("0 0 1 * * America/Havana", [ 2020, 10, 15 ], 2)
     # With the same time in UTC as the run in its zone
     assert_equal [ "01 07:00" ], runs("0 2 * * * America/New_York", [ 2026, 11, 1, 2 ], 1)
   end

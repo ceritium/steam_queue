@@ -7,9 +7,10 @@ module SteamQueue
         super do |task, *arguments|
           block.call(task.extend(Contained), *arguments)
         rescue StandardError, Async::Stop
-          raise
+          Kernel.raise
         rescue Exception => error
-          raise RuntimeError, "#{error.class}: #{error.message}", error.backtrace
+          # The reactor has its own #raise
+          Kernel.raise RuntimeError, "#{error.class}: #{error.message}", error.backtrace
         end
       end
     end

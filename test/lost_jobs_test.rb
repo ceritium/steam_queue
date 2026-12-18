@@ -758,6 +758,8 @@ class LostJobsTest < SteamQueue::TestCase
       when "grandchild" then Async { Async { raise NotImplementedError, "in a child task" }.wait }.wait
       when "exit" then Async { exit }.wait
       when "schedule" then Fiber.schedule { raise NotImplementedError }
+      when "reactor" then Fiber.scheduler.async { raise NotImplementedError, "in a child task" }.wait
+      when "reactor stop" then Fiber.scheduler.async { sleep }.tap(&:stop).wait
       when "stop" then Async { sleep }.tap(&:stop).wait
       end
     end
@@ -769,14 +771,15 @@ class LostJobsTest < SteamQueue::TestCase
 
   test "any error in a child task of a job fails only that job" do
     2.times { SleepingJob.perform_later }
-    %w[ child grandchild exit stop schedule ].each { |how| ChildErrorJob.perform_later(how) }
-    drain(fibers: 7)
+    [ "child", "grandchild", "exit", "reactor", "stop", "reactor stop", "schedule" ].each { |how| ChildErrorJob.perform_later(how) }
+    drain(fibers: 9)
     assert_equal %w[ slept slept ], Event.names
-    assert_equal 3, Job.count
-    child, grandchild, exited = Job.order(:id).pluck(:error)
+    assert_equal 4, Job.count
+    child, grandchild, exited, reactor = Job.order(:id).pluck(:error)
     assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, child)
     assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, grandchild)
     assert_match(/SystemExit/, exited)
+    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, reactor)
   end
 
   test "a job that is retried once it has ended isn't lost" do
