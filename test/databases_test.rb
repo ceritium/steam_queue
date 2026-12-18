@@ -1,17 +1,12 @@
 require "test_helper"
-require "active_job/continuable"
 
 # Apps with replicas, shards or several databases. They're all the same one here, but with other tables in the shard.
 class DatabasesTest < SteamQueue::TestCase
-  class ReadingJob < ApplicationJob
-    include ActiveJob::Continuable
-
+  class RetriedJob < ApplicationJob
     def perform(connection)
-      ActiveRecord::Base.connected_to(**connection) do
-        step(:one) { }
-        step(:two) { }
-      end
-      Event.create!(name: "done")
+      return Event.create!(name: "done") if executions > 1
+
+      ActiveRecord::Base.connected_to(**connection) { retry_job(wait: 0) }
     end
   end
 
@@ -48,11 +43,11 @@ class DatabasesTest < SteamQueue::TestCase
       assert_equal %w[ a ], Event.names
     end
 
-    test "a continuation saves its progress from another #{name}" do
-      ReadingJob.perform_later({ name => value })
+    test "jobs are retried from another #{name}" do
+      RetriedJob.perform_later({ name => value })
       drain
       assert_equal %w[ done ], Event.names
-      assert_equal %w[ succeeded ], SteamQueue::ExecutionRecord.pluck(:outcome)
+      assert_equal %w[ retried succeeded ], SteamQueue::ExecutionRecord.order(:id).pluck(:outcome)
     end
   end
 

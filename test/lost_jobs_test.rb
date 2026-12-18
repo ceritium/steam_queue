@@ -1,5 +1,5 @@
 require "test_helper"
-require "active_job/continuable"
+require "async"
 
 # Ways to lose a job, or to stop the others from running
 class LostJobsTest < SteamQueue::TestCase
@@ -60,15 +60,6 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = raise("boom")
   end
 
-  class UniqueContinuableJob < UniqueJob
-    include ActiveJob::Continuable
-
-    def perform
-      step(:one) { }
-      step(:two) { raise "boom" }
-    end
-  end
-
   class BinaryJob < ApplicationJob
     retry_on RuntimeError, wait: 0
 
@@ -93,29 +84,6 @@ class LostJobsTest < SteamQueue::TestCase
   class SecretJob < ApplicationJob
     self.log_arguments = false
     def perform(secret) = Event.create!(name: secret.inspect)
-  end
-
-  class TransactionalJob < ApplicationJob
-    include ActiveJob::Continuable
-    self.resume_options = { wait: 0 }
-    cattr_accessor :hook
-
-    def perform(items)
-      step(:items, start: 0) do |step|
-        (step.cursor...items).each do |item|
-          Event.transaction do
-            Event.create!(name: item.to_s)
-            hook&.call(item)
-          end
-          step.advance!
-        end
-      end
-    end
-  end
-
-  teardown do
-    TransactionalJob.hook = nil
-    SteamQueue.keep_batches_for = 1.day
   end
 
   def register = ProcessRecord.register(SecureRandom.uuid)
@@ -182,7 +150,7 @@ class LostJobsTest < SteamQueue::TestCase
     assert_match(/WorkerStopped/, Job.sole.error)
   end
 
-  { UniqueRetryJob => /boom/, UniqueRescueJob => /aborted its retry/, UniqueBlockJob => /aborted its retry/, UniqueContinuableJob => /boom/ }.each do |job_class, error|
+  { UniqueRetryJob => /boom/, UniqueRescueJob => /retry of the job was aborted/, UniqueBlockJob => /boom/ }.each do |job_class, error|
     test "#{job_class.name.demodulize}, whose callback aborts its retry, fails" do
       job_class.perform_later
       drain
@@ -193,7 +161,12 @@ class LostJobsTest < SteamQueue::TestCase
   test "a worker whose reactor was killed stops, and counts it as a crash" do
     KillerJob.perform_later
     worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02, heartbeat_interval: 0.1)
-    assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+    crashed = nil
+    release = ProcessRecord.method(:release)
+    stub(ProcessRecord, :release, ->(id, **options) { crashed = options[:crashed]; release.(id, **options) }) do
+      assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+    end
+    assert crashed
     assert_includes [ [ "ready", 4 ], [ "failed", nil ] ], Job.pick(:state, :interruption)
     assert_equal 0, ProcessRecord.count
   end
@@ -213,19 +186,6 @@ class LostJobsTest < SteamQueue::TestCase
       assert_equal (0...5).map(&:to_s) + %w[ limited scheduled ], Event.names.sort
       assert_equal %w[ failed ], states
     end
-  end
-
-  test "a connection lost in the commit doesn't skip an item of a continuation" do
-    lost = [ 2 ]
-    TransactionalJob.hook = lambda do |item|
-      if lost.delete(item)
-        connection = ActiveRecord::Base.connection_pool.active_connection?
-        IO.for_fd(connection.raw_connection.socket, autoclose: false).then { |io| BasicSocket.for_fd(io.fileno).tap { |s| s.autoclose = false }.shutdown }
-      end
-    end
-    TransactionalJob.perform_later(5)
-    drain
-    assert_equal (0...5).map(&:to_s), Event.names
   end
 
   test "a job left locked by its dead worker doesn't hold back its other jobs" do
@@ -279,9 +239,9 @@ class LostJobsTest < SteamQueue::TestCase
     RepeatableJob.perform_later("a")
     3.times do |i|
       process_id = register
-      id, payload, batch_id, batch_callback, _, interruption = Job.claim(process_id, [ "*" ], 1).sole
+      id, payload, _, interruption = Job.claim(process_id, [ "*" ], 1).sole
       # Handles the interruption, and dies
-      SteamQueue::Execution.new(id, process_id, payload, batch_id, batch_callback, interruption).perform if i == 1
+      SteamQueue::Execution.new(id, payload, interruption).perform if i == 1
       ProcessRecord.release(process_id, crashed: true) if i < 2
       Job.finish(id, process_id) if i == 2
     end
@@ -384,18 +344,9 @@ class LostJobsTest < SteamQueue::TestCase
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
     die(process_id)
-    stub(SteamQueue::Batch, :sweep, -> { raise "broken" }) do
+    stub(SteamQueue::ExecutionRecord, :clear, ->(_) { raise "broken" }) do
       with_worker(heartbeat_interval: 0.1) { wait_until(5) { Job.failed.any? } }
     end
-  end
-
-  test "batches can be kept forever" do
-    SteamQueue.keep_batches_for = nil
-    batch = SteamQueue::Batch.enqueue { RecordJob.perform_later("a") }
-    drain
-    batch.update!(finished_at: 1.year.ago)
-    SteamQueue::Batch.sweep
-    assert SteamQueue::Batch.exists?(batch.id)
   end
 
   test "a worker doesn't judge the others when the database's clock changes" do
@@ -545,14 +496,6 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = 4.times { ActiveRecord::Base.with_connection { |connection| connection.execute("SELECT pg_sleep(0.3)") } }
   end
 
-  test "an empty batch inside another one doesn't count as one of its jobs" do
-    batch = SteamQueue::Batch.enqueue do
-      RecordJob.perform_later("a")
-      SteamQueue::Batch.enqueue(on_finish: RecordJob.new("empty")) { }
-    end
-    assert_equal 1, batch.total_jobs
-  end
-
   test "a transaction isn't forgotten if the connection drops again while it connects" do
     connection = Event.lease_connection
     connection.disconnect!
@@ -625,8 +568,8 @@ class LostJobsTest < SteamQueue::TestCase
 
   test "a worker gets over its own connection being read-only" do
     broken = false
-    break_connection = -> { broken ||= ActiveRecord::Base.lease_connection.execute("SET default_transaction_read_only = on") }
-    stub(SteamQueue::Batch, :sweep, break_connection) do
+    break_connection = ->(_) { broken ||= ActiveRecord::Base.lease_connection.execute("SET default_transaction_read_only = on") }
+    stub(SteamQueue::ExecutionRecord, :clear, break_connection) do
       with_worker(heartbeat_interval: 0.1) do
         wait_until { broken }
         RecordJob.perform_later("a")
@@ -641,7 +584,7 @@ class LostJobsTest < SteamQueue::TestCase
   end
 
   test "a job that can't be enqueued because of a mistake in its code doesn't stop the worker" do
-    SteamQueue::Batch.enqueue(on_finish: AbstractJob) { RecordJob.perform_later("a") }
+    RecordJob.perform_later("a")
     with_worker(heartbeat_interval: 0.1, recurring: { task: { class: "LostJobsTest::AbstractJob", schedule: "every hour" } }) do
       wait_until { Record.any? }
       Record.update_all("next_run_at = now()")
@@ -744,6 +687,67 @@ class LostJobsTest < SteamQueue::TestCase
     drain
     assert_equal [ "bulk 1", "other" ], Event.names
     assert_equal %w[ failed ], states
+  end
+
+  class CopiesJob < ApplicationJob
+    def perform(how, name = nil)
+      return Event.create!(name: name) if name
+
+      %w[ a b ].each do |name|
+        copy = how == "dup" ? dup : self.class.deserialize(serialize)
+        copy.job_id = SecureRandom.uuid
+        copy.arguments = [ how, name ]
+        copy.send(:instance_variable_set, :@serialized_arguments, nil)
+        copy.enqueue
+      end
+    end
+  end
+
+  test "a job can enqueue copies of itself with another id" do
+    %w[ dup deserialize ].each { |how| CopiesJob.perform_later(how) }
+    drain
+    assert_equal %w[ a a b b ], Event.names.sort
+  end
+
+  class MovedJob < ApplicationJob
+    def perform = retry_job
+  end
+
+  test "a job left here by an app that moves its class to another queue is retried in the new one" do
+    MovedJob.perform_later
+    MovedJob.queue_adapter = :test
+    drain
+    assert_equal 0, Job.count
+    assert_equal 1, MovedJob.queue_adapter.enqueued_jobs.size
+  ensure
+    MovedJob.queue_adapter = :steam_queue
+  end
+
+  class ChildErrorJob < ApplicationJob
+    def perform(how)
+      case how
+      when "child" then Async { raise NotImplementedError, "in a child task" }.wait
+      when "grandchild" then Async { Async { raise NotImplementedError, "in a child task" }.wait }.wait
+      when "exit" then Async { exit }.wait
+      when "stop" then Async { sleep }.tap(&:stop).wait
+      end
+    end
+  end
+
+  class SleepingJob < ApplicationJob
+    def perform = (sleep 0.3; Event.create!(name: "slept"))
+  end
+
+  test "any error in a child task of a job fails only that job" do
+    2.times { SleepingJob.perform_later }
+    %w[ child grandchild exit stop ].each { |how| ChildErrorJob.perform_later(how) }
+    drain(fibers: 6)
+    assert_equal %w[ slept slept ], Event.names
+    assert_equal 3, Job.count
+    child, grandchild, exited = Job.order(:id).pluck(:error)
+    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, child)
+    assert_match(/NotImplementedError: in a child task\n#{__FILE__}/, grandchild)
+    assert_match(/SystemExit/, exited)
   end
 
   test "a job that is retried once it has ended isn't lost" do

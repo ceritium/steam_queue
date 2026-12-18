@@ -93,14 +93,6 @@ class InterruptionTest < SteamQueue::TestCase
     assert_empty Job.all
   end
 
-  test "keeps its batch" do
-    batch = SteamQueue::Batch.enqueue(on_success: RecordJob.new("success")) { RepeatableJob.perform_later("a") }
-    interrupt(crashed: true)
-    drain
-    assert_equal [ "a", "success" ], Event.names
-    assert batch.reload.succeeded?
-  end
-
   test "gives its slot once it's handled" do
     2.times { LimitedJob.perform_later("a") }
     Job.admit(10)

@@ -12,8 +12,6 @@ ActiveJob::Base.logger = Logger.new(ENV["LOG"] ? $stdout : nil)
 ActiveJob::Base.queue_adapter = :steam_queue
 # What the railtie does, after the gems are loaded
 ActiveJob::Base.include ActiveJob::EnqueueAfterTransactionCommit
-require "active_record/railties/job_checkpoints"
-ActiveSupport.on_load(:active_job_continuable) { prepend ActiveRecord::Railties::JobCheckpoints }
 
 ActiveRecord::Base.with_connection do |connection|
   connection.execute("SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public")
@@ -59,7 +57,7 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
     ActiveRecord::Base.with_connection do |connection|
       # The last queries of the workers that a test killed would deadlock with TRUNCATE
       wait_until { connection.select_value("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'").zero? }
-      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_batches, steam_queue_executions, events RESTART IDENTITY")
+      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_executions, events RESTART IDENTITY")
     end
   end
 
@@ -91,7 +89,6 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
 
   def drain(**options)
     pending = Job.where.not(state: :failed)
-    # Settling a batch can enqueue more jobs
-    with_worker(**options) { wait_until { pending.none? && SteamQueue::Batch.unsettled.none? && pending.none? } }
+    with_worker(**options) { wait_until { pending.none? } }
   end
 end

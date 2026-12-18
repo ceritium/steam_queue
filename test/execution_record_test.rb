@@ -1,4 +1,5 @@
 require "test_helper"
+require "active_job/continuable"
 
 class ExecutionRecordTest < SteamQueue::TestCase
   ExecutionRecord = SteamQueue::ExecutionRecord
@@ -12,6 +13,10 @@ class ExecutionRecordTest < SteamQueue::TestCase
 
   class RetriedByHandJob < ApplicationJob
     def perform = executions == 1 && retry_job
+  end
+
+  class EnqueuesItselfJob < ApplicationJob
+    def perform = executions == 1 && enqueue
   end
 
   class ExhaustedJob < ApplicationJob
@@ -40,16 +45,6 @@ class ExecutionRecordTest < SteamQueue::TestCase
     def perform
       step(:first) { Event.create!(name: "first") }
       step(:second) { raise Boom if resumptions.zero? }
-      step(:third) { }
-    end
-  end
-
-  class InterruptedJob < ApplicationJob
-    include ActiveJob::Continuable
-    self.resume_options = { wait: 0 }
-
-    def perform
-      step(:first) { interrupt!(reason: :test) if resumptions.zero? }
     end
   end
 
@@ -67,7 +62,6 @@ class ExecutionRecordTest < SteamQueue::TestCase
 
   test "records what ran, where and when" do
     LimitedJob.set(queue: "reports", priority: 3).perform_later("a")
-    batch = SteamQueue::Batch.enqueue { RecordJob.perform_later("b") }
     process_id = nil
     with_worker do |worker|
       wait_until { Job.none? }
@@ -80,7 +74,6 @@ class ExecutionRecordTest < SteamQueue::TestCase
         execution.outcome, execution.error, execution.process_id ]
     assert execution.created_at <= execution.started_at
     assert_operator execution.duration, :>, 0
-    assert_equal batch.id, ExecutionRecord.find_by!(job_id: 2).batch_id
   end
 
   test "each retry, with the error that caused it" do
@@ -93,10 +86,10 @@ class ExecutionRecordTest < SteamQueue::TestCase
     assert_nil executions.last.error
   end
 
-  test "retry_job without an error" do
-    RetriedByHandJob.perform_later
-    drain
-    assert_equal %w[ retried succeeded ], outcomes
+  test "retries without an error" do
+    [ RetriedByHandJob, EnqueuesItselfJob ].each(&:perform_later)
+    drain(threads: 1)
+    assert_equal %w[ retried retried succeeded succeeded ], outcomes
   end
 
   test "failed jobs, also once they're retried" do
@@ -124,16 +117,11 @@ class ExecutionRecordTest < SteamQueue::TestCase
     assert_equal %w[ succeeded ], outcomes
   end
 
-  test "continuations" do
+  test "continuations that Active Job resumes" do
     StepsJob.perform_later
     drain
     assert_equal %w[ retried succeeded ], outcomes
-    assert_match(/Boom/, ExecutionRecord.first.error)
-
-    InterruptedJob.perform_later
-    drain
-    assert_equal %w[ interrupted succeeded ], outcomes.last(2)
-    assert_nil ExecutionRecord.third.error
+    assert_equal %w[ first ], Event.names
   end
 
   test "a job whose worker died, only once" do

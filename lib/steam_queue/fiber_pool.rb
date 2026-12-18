@@ -1,6 +1,19 @@
 module SteamQueue
   # Runs every job in its own fiber, all of them on a single thread.
   class FiberPool < Pool
+    # Async stops the reactor, and with it the other jobs, if a child task raises something that isn't a StandardError
+    module Contained
+      def async(*, **, &block)
+        super do |task, *arguments|
+          block.call(task.extend(Contained), *arguments)
+        rescue StandardError, Async::Stop
+          raise
+        rescue Exception => error
+          raise RuntimeError, "#{error.class}: #{error.message}", error.backtrace
+        end
+      end
+    end
+
     def start
       require "async"
 
@@ -24,6 +37,7 @@ module SteamQueue
 
       def react
         Async do |task|
+          task.extend(Contained)
           while block = @work.pop
             task.async(block) { |_, work| run(work) }
           end

@@ -13,8 +13,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.integer :interruption, limit: 2
       t.bigint :interrupted_by
       t.integer :crashes, null: false, default: 0
-      t.bigint :batch_id
-      t.boolean :batch_callback, null: false, default: false
       t.timestamptz :run_at
       t.timestamptz :started_at
       t.timestamptz :created_at, null: false, default: -> { "now()" }
@@ -31,7 +29,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.index [ :key, :priority, :id ], where: "state = 2", name: "index_steam_queue_jobs_blocked"
       t.index [ :key, :id ], where: "state IN (1, 3) AND key IS NOT NULL", name: "index_steam_queue_jobs_holding_slot"
       t.index :process_id, where: "state = 3", name: "index_steam_queue_jobs_running"
-      t.index [ :batch_id, :batch_callback, :state ], where: "batch_id IS NOT NULL", name: "index_steam_queue_jobs_batch"
       t.index :active_job_id
     end
 
@@ -41,7 +38,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.string :queue, null: false
       t.integer :priority, null: false
       t.string :key
-      t.bigint :batch_id
       t.bigint :process_id, null: false
       t.integer :outcome, null: false, limit: 2
       t.timestamptz :created_at, null: false
@@ -63,20 +59,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.bigint :slots_from, null: false, default: 0
       t.integer :blocked_from_priority, null: false, default: -2**31
       t.bigint :blocked_from_id, null: false, default: 0
-    end
-
-    create_table :steam_queue_batches do |t|
-      t.integer :total_jobs, null: false, default: 0
-      t.json :on_success
-      t.json :on_failure
-      t.json :on_finish
-      t.json :metadata, null: false
-      t.timestamptz :created_at, null: false, default: -> { "now()" }
-      t.timestamptz :failed_at
-      t.timestamptz :finished_at
-
-      t.index :id, where: "finished_at IS NULL", name: "index_steam_queue_batches_unfinished"
-      t.index :finished_at, where: "finished_at IS NOT NULL", name: "index_steam_queue_batches_finished"
     end
 
     create_table :steam_queue_processes do |t|

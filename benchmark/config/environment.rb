@@ -35,11 +35,6 @@ class NoopJob < ActiveJob::Base
   def perform = MARKS.syswrite(".")
 end
 
-# GoodJob gives arguments to the callbacks
-class BatchDoneJob < ActiveJob::Base
-  def perform(*) = MARKS.syswrite(".")
-end
-
 class IoJob < ActiveJob::Base
   def perform
     sleep 0.05

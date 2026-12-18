@@ -1,0 +1,15 @@
+# Removes the batches and the progress of continuations. Let the batches finish and stop the workers first: the previous ones
+# can't use the new functions.
+class UpgradeSteamQueueTo5 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def up
+    drop_table :steam_queue_batches, if_exists: true
+    %i[ batch_id batch_callback advanced ].each { |column| remove_column :steam_queue_jobs, column, if_exists: true }
+    remove_column :steam_queue_executions, :batch_id, if_exists: true
+    change_table_comment :steam_queue_jobs, "SteamQueue 5"
+    SteamQueue::Functions.install
+  end
+
+  def down
+    change_table_comment :steam_queue_jobs, "SteamQueue 4"
+  end
+end

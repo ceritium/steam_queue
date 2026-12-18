@@ -10,8 +10,6 @@ An Active Job backend for PostgreSQL that lives in your application's database.
 - **Transactional.** Enqueueing is a single `INSERT` on your connection: the job commits or rolls back with your data, and takes no lock that other transactions or workers could wait for.
 - **Concurrency limits** by key, with dynamic limits. A blocked job isn't picked up until it has a slot.
 - **Threads or fibers.**
-- **Batches** that enqueue other jobs when they finish.
-- **Continuations that keep their progress** even if their worker is killed.
 - **Recurring jobs that aren't lost** if no worker was running when they were due.
 - **No extra processes.** A single process is enough. Any worker schedules, unblocks, and recovers the jobs of dead workers.
 
@@ -32,7 +30,7 @@ bin/rails db:migrate
 bundle exec steam_queue --threads 5
 ```
 
-The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)). Set the adapter in development too if you use batches or continuations, which need it. `table_name_prefix` and `table_name_suffix` aren't supported.
+The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)). `table_name_prefix` and `table_name_suffix` aren't supported.
 
 Each worker needs `threads + 1` database connections, and Rails gives 5 by default: set `max_connections` in `config/database.yml`. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
 
@@ -137,63 +135,6 @@ Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs
 
 To remove jobs use `destroy`, which leaves those that have a slot alone. If `delete_all` or SQL deletes one of them, those waiting for its slot can wait for about 10 minutes.
 
-## Batches
-
-```ruby
-SteamQueue::Batch.enqueue(on_success: PublishImportJob.new(import), on_failure: AlertJob, metadata: { user: }) do
-  rows.each { |row| ImportRowJob.perform_later(row) }
-end
-```
-
-The batch and its jobs are committed together. For many jobs, `ActiveJob.perform_all_later` inside the block enqueues them with a single `INSERT`.
-
-- `on_failure` is enqueued the first time a job fails for good, without waiting for the rest.
-- `on_success` is enqueued when all the jobs finish and none failed. Discarded jobs don't count as failed.
-- `on_finish` is enqueued when all the jobs finish or fail.
-
-A callback that can't be enqueued, e.g. because its class was removed, is kept as a failed job.
-
-Callbacks are job classes, or instances to give them arguments and options. Both they and the jobs of the batch find it in `SteamQueue::Batch.current`, with its `metadata`, `total_jobs`, `pending_jobs`, `completed_jobs`, `failed_jobs`, `finished?`, `succeeded?` and `failed?`.
-
-Jobs enqueued by a job of the batch don't join it unless it adds them, which is also the way to fill a big batch little by little:
-
-```ruby
-class ImportJob < ApplicationJob
-  def perform(import)
-    import.rows.in_batches do |rows|
-      SteamQueue::Batch.current.add { ActiveJob.perform_all_later(rows.map { ImportRowJob.new(it) }) }
-    end
-  end
-end
-
-SteamQueue::Batch.enqueue(on_success: PublishImportJob.new(import)) { ImportJob.perform_later(import) }
-```
-
-Adding jobs to a batch that has finished raises `SteamQueue::Batch::AlreadyFinished`.
-
-`batch.retry!` enqueues its failed jobs again, as does `retry!` on one of them. The batch is then unfinished, and enqueues its callbacks again when it finishes.
-
-Finished batches are deleted after a day (`SteamQueue.keep_batches_for`), unless they have failed jobs.
-
-## Continuations
-
-[`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) jobs are interrupted at their next checkpoint when the worker stops, and resumed by another one. Their progress is also saved at every checkpoint, and each time a step ends or its cursor advances. If the worker dies, or stops without waiting for the next checkpoint, they fail like [any other job](#interrupted-jobs), and go on from there when they're retried.
-
-Advance the cursor after the changes of each item:
-
-```ruby
-step :rows do |step|
-  import.rows.find_each(start: step.cursor) do |row|
-    row.process!
-    step.advance! from: row.id
-  end
-end
-```
-
-Only the item that was cut off halfway can be repeated, so use continuations for jobs whose steps and items can be. A step can't run, nor its cursor advance, inside a transaction: the progress could be saved without the changes, or the other way around, so it raises `ActiveJob::Continuation::CheckpointError`.
-
-Inside `Async`, the progress is saved from any task, but only the fiber of the job can be interrupted: call `step.checkpoint!` there from time to time.
-
 ## Recurring jobs
 
 ```yaml
@@ -228,7 +169,7 @@ SteamQueue.on_failure = ->(error, job) do
 end
 ```
 
-It's called once, right after the job fails, so it isn't if the worker is killed at that moment. Error trackers with an Active Job integration already report the errors that jobs raise; check that you don't get them twice.
+It's called right after the job fails, so it isn't if the worker is killed at that moment. It can be called twice for a job whose worker was given up for dead but was still running it. Error trackers with an Active Job integration already report the errors that jobs raise; check that you don't get them twice.
 
 ### Interrupted jobs
 
@@ -246,7 +187,6 @@ end
 - How long a worker waits for its jobs before it stops is the [`shutdown_timeout`](#stopping).
 - A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).
 - The job keeps its concurrency slot until a worker of its queue handles the error.
-- [Continuations](#continuations) need a `retry_on` too, but they don't start over.
 
 ## History
 
@@ -267,7 +207,7 @@ SteamQueue::ExecutionRecord.where(active_job_id: job.job_id).order(:id).pluck(:o
 
 Failing because of an [interruption](#interrupted-jobs) isn't recorded as another execution.
 
-It also has the arguments, queue, priority, key, batch and process. Jobs waiting or running aren't there, but in `SteamQueue::Job`.
+It also has the arguments, queue, priority, key and process. Jobs waiting or running aren't there, but in `SteamQueue::Job`.
 
 Workers delete the records after a day. To change it, or to record nothing:
 
@@ -293,6 +233,7 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 
 ## Ideas
 
+- Batches, and continuations that keep their progress. Both existed until [a384531](https://github.com/ceritium/steam_queue/commit/a384531), but many of the bugs that the reviews found were in them, so they can wait until the rest is solid. Meanwhile an [`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) job is like any other: Active Job resumes it after an error, but a worker that stops doesn't interrupt it, and its progress isn't saved until it's retried.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
 - Ractor workers, once Rails supports running applications in ractors.
 
@@ -304,7 +245,7 @@ bin/rails generate steam_queue:update   # copies the new migrations, if there ar
 bin/rails db:migrate
 ```
 
-Migrate before you deploy the workers: the new ones don't start until the tables are up to date, and the old ones go on working meanwhile.
+Migrate before you deploy the workers: the new ones don't start until the tables are up to date, and the old ones go on working meanwhile, unless the migration says that they must be stopped.
 
 ## Schemas per tenant
 

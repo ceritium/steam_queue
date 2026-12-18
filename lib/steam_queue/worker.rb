@@ -6,7 +6,6 @@ module SteamQueue
     BATCH_SIZE = 500
     DEFAULT_THREADS = 5
     RECURRING_INTERVAL = 1
-    SETTLE_INTERVAL = 0.1
     ADMISSION_RETRY_INTERVAL = 0.05
     SWEEP_INTERVAL = 600
     # A long transaction keeps dead rows from being vacuumed, and some queries read them all.
@@ -39,7 +38,7 @@ module SteamQueue
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = @next_settle = @next_admission = @next_full_claim = 0
+      @next_recurring = @next_admission = @next_full_claim = 0
       # Not all the workers of a deploy at once
       @next_sweep = now + rand * SWEEP_INTERVAL
 
@@ -51,7 +50,6 @@ module SteamQueue
       @finished = []
       @finished_before = []
       @running = Concurrent::Map.new
-      @unsettled_batches = Concurrent::Map.new
       @pool = (fibers ? FiberPool : ThreadPool).new(fibers || threads || DEFAULT_THREADS) { @wake << true }
     end
 
@@ -69,7 +67,6 @@ module SteamQueue
 
     def stop
       @stopping = true
-      SteamQueue.stopping = true
       @wake << true
     end
 
@@ -111,7 +108,6 @@ module SteamQueue
       def work
         @recurring.sync
         @pool.start
-        SteamQueue.stopping = false
         register
         listen if SteamQueue.listen_notify
         start_watchdog
@@ -160,7 +156,6 @@ module SteamQueue
         @failed = false
         attempt { maintain } if now >= @next_heartbeat
         attempt { enqueue_recurring } if now >= @next_recurring
-        attempt { settle_batches } if now >= @next_settle
         admitted = attempt { admit }
         attempt { claim }
         attempt { sweep_keys } if now >= @next_sweep
@@ -191,7 +186,6 @@ module SteamQueue
 
       def idle_time(admitted)
         times = [ @polling_interval ]
-        times << SETTLE_INTERVAL unless @unsettled_batches.empty?
         times << (@next_admission - now).clamp(0, nil) unless admitted
         times << (@next_sweep - now).clamp(0, nil)
         times << (@next_heartbeat - now).clamp(0, nil)
@@ -232,25 +226,24 @@ module SteamQueue
         end
         start(jobs)
         jobs.each do |job|
-          [ job.last, "*" ].each { |queue| @last_claimed[queue] = [ @last_claimed[queue], job.values_at(4, 0) ].compact.max }
+          [ job.last, "*" ].each { |queue| @last_claimed[queue] = [ @last_claimed[queue], job.values_at(2, 0) ].compact.max }
         end
       end
 
       def start(jobs)
         process_id = @process_id
-        jobs.each do |id, payload, batch_id, batch_callback, _priority, interruption|
+        jobs.each do |id, payload, _priority, interruption|
           # The same process can run it again if it fails and is retried
           token = @running[[ process_id, id ]] = Object.new
-          @pool.post { perform(token, id, process_id, payload, batch_id, batch_callback, interruption) }
+          @pool.post { perform(token, id, process_id, payload, interruption) }
         end
       end
 
-      def perform(token, id, process_id, payload, batch_id, batch_callback, interruption)
+      def perform(token, id, process_id, payload, interruption)
         outcome, error = :failed, killed
-        outcome, error, retry_row = execute { Execution.new(id, process_id, payload, batch_id, batch_callback, interruption) }
+        outcome, error, retry_row = execute { Execution.new(id, payload, interruption) }
       ensure
         finish(token, id, process_id, outcome, error, retry_row)
-        @unsettled_batches[batch_id] = true if batch_id && !batch_callback
         @finished << id
         # Not if it couldn't finish, or it would be taken for a lost claim and run again
         @running.delete_pair([ process_id, id ], token)
@@ -314,10 +307,7 @@ module SteamQueue
         # If not, it was pruned while alive, and its running jobs aren't its own anymore
         elapsed ? attempt { release_lost_claims } : register
         attempt { reap } unless late || !in_time.cover?(elapsed)
-        SteamQueue.silence do
-          attempt { Batch.sweep }
-          attempt { ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) if SteamQueue.keep_executions_for }
-        end
+        SteamQueue.silence { attempt { ExecutionRecord.clear(SteamQueue.keep_executions_for.ago) } } if SteamQueue.keep_executions_for
       end
 
       def schedule_heartbeat
@@ -333,18 +323,6 @@ module SteamQueue
       def sweep_keys
         @last_swept = backing_off(->(time) { @next_sweep = time }) { Job.sweep_keys(@last_swept || "") }
         @next_sweep = now + SWEEP_INTERVAL unless @last_swept
-      end
-
-      # In the main loop, so that the jobs that finish at about the same time share one query.
-      # If it fails the sweep does it.
-      def settle_batches
-        ids = @unsettled_batches.keys
-        return if ids.empty?
-
-        @next_settle = now + SETTLE_INTERVAL
-        ids.each { |id| @unsettled_batches.delete(id) }
-        skipped = backing_off(->(time) { @next_settle = [ @next_settle, time ].max }) { Batch.settle(ids) }
-        skipped.each { |id| @unsettled_batches[id] = true }
       end
 
       # Claims that committed but whose response never arrived, e.g. because the connection dropped. Only those made before the
@@ -376,7 +354,6 @@ module SteamQueue
       end
 
       def shutdown(crashed: false)
-        SteamQueue.stopping = true
         @listener&.stop
         @pool.close
         if drained?
@@ -406,12 +383,6 @@ module SteamQueue
       end
 
       def release(crashed:)
-        begin
-          settle_batches
-        rescue => error
-          SteamQueue.report(error)
-        end
-
         ProcessRecord.release(@process_id, crashed: !!crashed)
         true
       end

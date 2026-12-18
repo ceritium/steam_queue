@@ -3,21 +3,11 @@ require_relative "support"
 
 TIMEOUT = 30
 
-def enqueue_batch(jobs)
-  options = { on_finish: BatchDoneJob }
-  case QUEUE
-  when "steam_queue" then SteamQueue::Batch.enqueue(**options) { enqueue(jobs) }
-  when "solid_queue" then SolidQueue::Batch.enqueue(**options) { enqueue(jobs) }
-  when "good_job" then GoodJob::Batch.enqueue(**options) { enqueue(jobs) }
-  end
-end
-
-# Jobs per second from the first one to the last, so booting doesn't count.
-# With batches, the last job to run is a callback
-def throughput(jobs, batches: 0, **worker)
+# Jobs per second from the first one to the last, so booting doesn't count
+def throughput(jobs, **worker)
   reset
-  batches.zero? ? enqueue(jobs) : jobs.each_slice(jobs.size / batches) { |slice| enqueue_batch(slice) }
-  size = jobs.size + batches
+  enqueue(jobs)
+  size = jobs.size
   connection.execute("VACUUM ANALYZE")
   connection.execute("CHECKPOINT")
 
@@ -73,7 +63,6 @@ results = {
   "enqueue in batches of 1000" => -> { rate(n[20_000]) { enqueue(Array.new(n[20_000]) { NoopJob.new }) } },
   "run, 1 process x 5 threads" => -> { throughput(Array.new(n[10_000]) { NoopJob.new }) },
   "run, 4 processes x 5 threads" => -> { throughput(Array.new(n[20_000]) { NoopJob.new }, processes: 4) },
-  "run 10 batches of 1000, 4 x 5" => -> { throughput(Array.new(n[10_000]) { NoopJob.new }, batches: 10, processes: 4) },
   "run 50 ms IO jobs, 100 fibers" => -> { throughput(Array.new(n[5000]) { IoJob.new }, fibers: 100) unless QUEUE == "good_job" },
   "run, limit 1 on each of 100 keys, 4 x 5" => -> { throughput(Array.new(n[5000]) { |i| KeyedJob.new(i % 100) }, processes: 4) },
   "run, limit 1 on a single key, 4 x 5" => -> { throughput(Array.new(n[1000]) { KeyedJob.new(1) }, processes: 4) },

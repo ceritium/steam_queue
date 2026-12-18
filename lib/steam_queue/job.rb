@@ -12,20 +12,18 @@ module SteamQueue
     # Deleting a job that holds a slot would leave the jobs blocked behind it waiting
     before_destroy { throw :abort if lock!.running? || (ready? && key) }
 
-    NOT_INTERRUPTED = { interruption: nil, interrupted_by: nil, crashes: 0 }.freeze
-
     class << self
       # Only inserts: taking a lock on the key here would hold it until the caller's transaction ends.
-      def enqueue_all(active_jobs, **attributes)
+      def enqueue_all(active_jobs)
         return 0 if active_jobs.empty?
 
-        writing { insert(active_jobs, **attributes) }
+        writing { insert(active_jobs) }
       end
 
       # For the jobs that must be committed with the current transaction. #enqueue could defer them until after the commit,
       # and lose them
-      def enqueue_now(active_job, **attributes)
-        active_job.run_callbacks(:enqueue) { enqueue_all([ active_job ], **attributes) }
+      def enqueue_now(active_job)
+        active_job.run_callbacks(:enqueue) { enqueue_all([ active_job ]) }
       end
 
       # Nil if another worker was doing it, which may not see the last jobs
@@ -70,10 +68,10 @@ module SteamQueue
       end
 
       private
-        def insert(active_jobs, **attributes)
+        def insert(active_jobs)
           running, active_jobs = active_jobs.partition(&:steam_queue_execution)
           running.each do |job|
-            row = attributes_for(job, **attributes)
+            row = attributes_for(job)
             # It's inserted later, when the job can't rescue an error anymore
             ActiveSupport::JSON.encode(row)
             job.steam_queue_execution.retry_row = row
@@ -81,7 +79,7 @@ module SteamQueue
           end
           return running.size if active_jobs.empty?
 
-          rows = active_jobs.map { |job| attributes_for(job, **attributes) }
+          rows = active_jobs.map { |job| attributes_for(job) }
           ids = insert_all!(rows, returning: %w[ active_job_id id ]).rows.to_h
           active_jobs.each do |job|
             job.provider_job_id = ids.fetch(job.job_id)
@@ -91,28 +89,18 @@ module SteamQueue
           running.size + active_jobs.size
         end
 
-        def attributes_for(active_job, batch_id: nil, batch_callback: false)
+        def attributes_for(active_job)
           Concurrency.validate_included!(active_job.class)
-          retried = active_job.steam_queue_execution
           data = active_job.serialize
           key, limit = data["steam_queue_limit"]
           scheduled_at = active_job.scheduled_at if active_job.scheduled_at&.future?
-          batch_id, batch_callback = retried.batch_id, retried.batch_callback if retried
           recorded = SteamQueue.record_arguments && active_job.class.log_arguments?
 
           {
             active_job_id: active_job.job_id, queue: active_job.queue_name || "default", priority: active_job.priority || 0,
             key: key, key_limit: limit, run_at: scheduled_at, payload: data, state: initial_state(key, scheduled_at),
-            recorded_payload: recorded ? nil : data.except("arguments"),
-            batch_id: batch_id || (join_open_batch unless retried), batch_callback: batch_callback
+            recorded_payload: recorded ? nil : data.except("arguments")
           }
-        end
-
-        def join_open_batch
-          if batch = Batch.open
-            batch.size += 1
-            batch.id
-          end
         end
 
         def notify(rows)
@@ -135,18 +123,8 @@ module SteamQueue
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
-        rebuild if batch_callback && started_at.nil?
-        update!(state: self.class.send(:initial_state, key), error: nil, **NOT_INTERRUPTED)
-        Batch.find_by(id: batch_id)&.reopen if batch_id && !batch_callback
+        update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, interrupted_by: nil, crashes: 0)
       end
     end
-
-    private
-      # A callback of a batch that failed before it was enqueued, and doesn't have its key
-      def rebuild
-        job = ActiveJob::Base.deserialize(payload)
-        job.send(:deserialize_arguments_if_needed)
-        assign_attributes(self.class.send(:attributes_for, job, batch_id:, batch_callback:).slice(:key, :key_limit, :payload, :recorded_payload))
-      end
   end
 end

@@ -3,121 +3,38 @@ require "active_support/lazy_load_hooks"
 module SteamQueue
   module ActiveJobExtensions
     # The job being run has its execution, as it can use other fibers and threads
-    module Executing
-      def deserialize(...)
+    def deserialize(...)
+      super
+      @steam_queue_execution = SteamQueue::Execution.current
+    end
+
+    def steam_queue_execution # :nodoc:
+      @steam_queue_execution if @steam_queue_execution&.running?(self)
+    end
+
+    private
+      # Active Job handles the error as if it was raised in #perform, but without running any of it
+      def _perform_job
+        error = steam_queue_execution&.interruption
+        error ? raise(error, error.message, []) : super
+      end
+
+      # A retry_on for the error of its arguments, even as the cause of another, would repeat the job
+      def deserialize_arguments_if_needed
         super
-        @steam_queue_execution = SteamQueue::Execution.current&.attach(self)
+      rescue
+        raise unless error = steam_queue_execution&.interruption
+
+        raise error, error.message, [], cause: nil
       end
-
-      def steam_queue_execution # :nodoc:
-        @steam_queue_execution unless @steam_queue_execution&.ended?
-      end
-    end
-
-    module Continuable
-      def checkpoint!
-        steam_queue_execution&.checkpoint(self)
-        super
-      end
-
-      # Active Job has the progress of a step saved when the next one starts, but there can be other code after it
-      def step(...)
-        StepOutsideTransactions.check! if steam_queue_execution
-        super.tap { steam_queue_execution&.checkpoint(self) }
-      end
-
-      private
-        def resume_job(exception)
-          super
-          return unless execution = steam_queue_execution
-          raise exception unless successfully_enqueued?
-
-          exception.is_a?(ActiveJob::Continuation::Interrupt) ? execution.handled(:interrupted, nil) : execution.handled(:retried, exception)
-        end
-    end
-
-    # Active Record forbids saving the progress inside a transaction, which could be rolled back. But by then the cursor has
-    # moved, and a retry would skip an item. It doesn't check the end of a step.
-    module StepOutsideTransactions
-      def self.check!
-        return if ActiveRecord.all_open_transactions.none?
-
-        raise ActiveJob::Continuation::CheckpointError, "A step can't run, nor its cursor advance, inside a transaction"
-      end
-
-      def set!(...)
-        StepOutsideTransactions.check!
-        super
-      end
-    end
-
-    # Here Active Job handles the error as if it was raised in #perform, but without running any of it
-    module Interruptions
-      private
-        def _perform_job
-          error = steam_queue_execution&.interruption
-          error ? raise(error, error.message, []) : super
-        end
-
-        # A retry_on for the error of its arguments, even as the cause of another, would repeat the job
-        def deserialize_arguments_if_needed
-          super
-        rescue
-          raise unless error = steam_queue_execution&.interruption
-
-          raise error, error.message, [], cause: nil
-        end
-    end
-
-    # A deferred job would be enqueued when the batch is already closed
-    module Enqueuing
-      def self.validate!(active_job)
-        return unless active_job.class.enqueue_after_transaction_commit && SteamQueue::Batch.open
-        return unless active_job.class.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
-
-        raise ArgumentError, "#{active_job.class} can't join a batch with enqueue_after_transaction_commit = true"
-      end
-
-      def enqueue(...)
-        Enqueuing.validate!(self)
-        super
-      end
-    end
-
-    module BulkEnqueuing
-      def perform_all_later(*jobs)
-        jobs.flatten.each { |job| Enqueuing.validate!(job) }
-        super
-      end
-    end
 
     # Events of the errors that a job handles with retry_on or discard_on
-    HANDLED = { "enqueue_retry.active_job" => :retried, "retry_stopped.active_job" => :discarded, "discard.active_job" => :discarded }
-
-    HANDLED.each do |event, outcome|
+    { "enqueue_retry.active_job" => :retried, "retry_stopped.active_job" => :discarded, "discard.active_job" => :discarded }.each do |event, outcome|
       ActiveSupport::Notifications.subscribe(event) do |*, payload|
-        next unless execution = payload[:job].steam_queue_execution
-
-        # A callback of the job can abort the retry, and the job would be lost
-        if outcome == :retried && !payload[:job].successfully_enqueued?
-          execution.handled(:failed, payload[:error] || ActiveJob::EnqueueError.new("A callback of the job aborted its retry"))
-        else
-          execution.handled(outcome, payload[:error])
-        end
+        payload[:job].steam_queue_execution&.handled(outcome, payload[:job], payload[:error])
       end
     end
   end
 end
 
-ActiveSupport.on_load(:active_job) do
-  prepend SteamQueue::ActiveJobExtensions::Executing
-  prepend SteamQueue::ActiveJobExtensions::Enqueuing
-  prepend SteamQueue::ActiveJobExtensions::Interruptions
-end
-# Not with the load hook, which runs before there are steps
-require "active_job/continuation"
-ActiveJob::Continuable.prepend SteamQueue::ActiveJobExtensions::Continuable
-ActiveJob::Continuation::Step.prepend SteamQueue::ActiveJobExtensions::StepOutsideTransactions
-ActiveJob.singleton_class.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
-# Rails prepends this one later, and it would put off the jobs before they're checked
-ActiveJob::EnqueueAfterTransactionCommit::ActiveJobMethods.prepend SteamQueue::ActiveJobExtensions::BulkEnqueuing
+ActiveSupport.on_load(:active_job) { prepend SteamQueue::ActiveJobExtensions }

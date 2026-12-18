@@ -142,7 +142,7 @@ END $$;
 -- A range instead of queue = q, because only the index by queue can return it in order. With =, the planner can choose
 -- the other one, and scan all the jobs of the other queues.
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n int, after_priorities int[], after_ids bigint[], granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint, queue varchar)
+  RETURNS TABLE(id bigint, payload json, priority int, interruption smallint, queue varchar)
   LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 #variable_conflict use_column
 DECLARE ids bigint[] := '{}'; missing int; star int := array_position(qs, '*');
@@ -180,16 +180,9 @@ BEGIN
   RETURN QUERY
     WITH claimed AS (
       UPDATE steam_queue_jobs SET state = 3, process_id = p, started_at = clock_timestamp() WHERE id = ANY(ids)
-      RETURNING id, payload, batch_id, batch_callback, priority, interruption, queue)
+      RETURNING id, payload, priority, interruption, queue)
     SELECT * FROM claimed ORDER BY array_position(ids, id);
 END $$;
-
--- For the workers with version 1, during a deploy
-CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], n int, after_priority int, after_id bigint, granted bigint[])
-  RETURNS TABLE(id bigint, payload json, batch_id bigint, batch_callback boolean, priority int, interruption smallint) LANGUAGE sql AS $$
-  SELECT id, payload, batch_id, batch_callback, priority, interruption FROM steam_queue_claim(p, qs, array_fill(0, ARRAY[cardinality(qs)]), n,
-    array_fill(after_priority, ARRAY[cardinality(qs)]), array_fill(after_id, ARRAY[cardinality(qs)]), granted)
-$$;
 
 -- Returns NULL if the job no longer belongs to the process, and if not the job that got its slot, or 0.
 -- A process given up for dead can still finish its job, unless it was retried: it knows how the job really ended.
@@ -211,8 +204,8 @@ BEGIN
 
   -- Failing because of an interruption isn't another execution
   IF keep AND (job.interruption IS NULL OR job.interrupted_by = p) THEN
-    INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome, error)
-      VALUES (j, job.active_job_id, job.queue, job.priority, job.key, job.batch_id, p,
+    INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, process_id, payload, created_at, started_at, outcome, error)
+      VALUES (j, job.active_job_id, job.queue, job.priority, job.key, p,
         coalesce(job.recorded_payload, job.payload), job.created_at, job.started_at, outcome, err);
   END IF;
   -- If it had failed, it already gave its slot
@@ -232,8 +225,8 @@ BEGIN
   UPDATE steam_queue_processes SET last_heartbeat_at = '-infinity' WHERE id = p;
 
   ids := ARRAY(SELECT id FROM steam_queue_jobs WHERE process_id = p AND state = 3 FOR UPDATE SKIP LOCKED);
-  INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, batch_id, process_id, payload, created_at, started_at, outcome)
-    SELECT id, active_job_id, queue, priority, key, batch_id, p, coalesce(recorded_payload, payload), created_at, started_at, CASE WHEN crashed THEN 4 ELSE 5 END
+  INSERT INTO steam_queue_executions (job_id, active_job_id, queue, priority, key, process_id, payload, created_at, started_at, outcome)
+    SELECT id, active_job_id, queue, priority, key, p, coalesce(recorded_payload, payload), created_at, started_at, CASE WHEN crashed THEN 4 ELSE 5 END
     FROM steam_queue_jobs WHERE id = ANY(ids) AND interruption IS NULL AND keep;
 
   -- It may kill its workers even without running, e.g. when its arguments are loaded
@@ -259,16 +252,14 @@ $$;
 
 -- Releases the jobs of one dead process, as steam_queue_release. If there isn't any, fills the keys whose next job didn't
 -- get its slot, because it was being changed. See docs/adr/0001-sweeping-keys.md.
--- The threshold is for the workers with version 2, which don't say theirs. Their column is read through JSON because it
--- doesn't exist if the migration is rolled back.
 -- Before PostgreSQL 18, a scan that can't be avoided seems so expensive with enable_seqscan = off that the query is compiled.
 CREATE OR REPLACE FUNCTION steam_queue_reap(default_threshold float8, keep boolean) RETURNS bigint[] LANGUAGE plpgsql
   SET lock_timeout = '1s' SET enable_seqscan = off SET enable_bitmapscan = off SET jit = off AS $$
 DECLARE p bigint; failed bigint[];
 BEGIN
   -- At random, in case there's one whose jobs are locked
-  SELECT id INTO p FROM steam_queue_processes process
-    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => coalesce((to_jsonb(process)->>'alive_threshold')::float8, default_threshold))
+  SELECT id INTO p FROM steam_queue_processes
+    WHERE last_heartbeat_at < clock_timestamp() - make_interval(secs => coalesce(alive_threshold, default_threshold))
     ORDER BY random() LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF p IS NULL THEN
     SELECT process_id INTO p FROM steam_queue_jobs j WHERE state = 3 AND NOT EXISTS (SELECT FROM steam_queue_processes WHERE id = j.process_id) LIMIT 1;

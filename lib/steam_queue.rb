@@ -12,7 +12,6 @@ module SteamQueue
   autoload :Record, "steam_queue/record"
   autoload :Functions, "steam_queue/functions"
   autoload :Job, "steam_queue/job"
-  autoload :Batch, "steam_queue/batch"
   autoload :Execution, "steam_queue/execution"
   autoload :ExecutionRecord, "steam_queue/execution_record"
   autoload :ProcessRecord, "steam_queue/process_record"
@@ -34,7 +33,6 @@ module SteamQueue
   ERRORS = [ StandardError, ScriptError, SystemStackError ]
 
   class << self
-    attr_accessor :stopping
 
     # Whether enqueueing notifies idle workers, instead of having them wait for their next poll
     attr_accessor :listen_notify
@@ -45,8 +43,6 @@ module SteamQueue
     # Whether that record includes the arguments of the jobs enqueued from now on, unless their class has log_arguments = false
     attr_accessor :record_arguments
 
-    # How long finished batches are kept, unless they still have jobs. Nil keeps them forever.
-    attr_accessor :keep_batches_for
 
     # Called with the error and the SteamQueue::Job when a job fails, once it's committed. By default it goes to Rails.error.
     attr_accessor :on_failure
@@ -100,7 +96,6 @@ module SteamQueue
 
   self.keep_executions_for = 1.day
   self.record_arguments = true
-  self.keep_batches_for = 1.day
   # Rails.error ignores the errors that it already has, which are most
   self.on_failure = ->(error, job) do
     ActiveSupport.error_reporter&.report(error, handled: false, source: "steam_queue", context: { job_id: job.id, job_class: job.job_class })

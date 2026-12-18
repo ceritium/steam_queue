@@ -6,7 +6,7 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "9433c79d8977e85b" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "9433c79d8977e85b", 5 => "61b4b48a3c0fc364" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 
@@ -99,26 +99,6 @@ class UpgradeTest < SteamQueue::TestCase
       assert_equal [ CURRENT, 0 ], versions
       Functions.ensure!
       assert_equal [ CURRENT ] * 2, versions
-      raise ActiveRecord::Rollback
-    end
-  end
-
-  test "workers with version 1 can claim during a deploy" do
-    [ [ "default", 1 ], [ "low", 0 ], [ "other", 0 ] ].each { |queue, priority| RecordJob.set(queue:, priority:).perform_later("a") }
-    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
-    claim = ->(queues) { Job.lease_connection.select_rows("SELECT * FROM steam_queue_claim(#{process_id}, ARRAY[#{queues}]::text[], 5, -2147483648, 0, ARRAY[NULL]::bigint[])") }
-    rows = claim.("'default', 'low'")
-    assert_equal [ 2, 1 ], rows.map(&:first)
-    assert_equal 6, rows.first.size
-    assert_equal [ 3 ], claim.("'*'").map(&:first)
-  end
-
-  test "dead workers are still released if the last migration was rolled back" do
-    ActiveRecord::Base.transaction do
-      MIGRATIONS.last.new.migrate(:down)
-      Job.lease_connection.execute("INSERT INTO steam_queue_processes (instance_id, hostname, pid, last_heartbeat_at) VALUES (gen_random_uuid(), '', 1, now() - interval '1 day')")
-      assert Functions.call("steam_queue_reap(60, true)")
-      assert_equal 0, Functions.call("count(*) FROM steam_queue_processes")
       raise ActiveRecord::Rollback
     end
   end
