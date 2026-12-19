@@ -8,7 +8,6 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **`every 5 minutes at 8am` raises a `NoMethodError`** that doesn't name the task. It comes from Fugit, and the worker doesn't start, as with any other invalid schedule.
 - **Fugit also decides what happens when the clock changes.** A daily task can run twice on the night that repeats its hour. In zones that change at midnight, like those of Chile, Cuba or Lebanon, a weekly run can be skipped, and a monthly one at midnight can wait, with an error, until the change. Our own calculation avoided it, but took more code than it was worth.
 - **If the database's clock was ahead and is corrected, the tasks that ran meanwhile wait** until it gets to that time again, as their next run is stored. At most they're late by as much as it was ahead. Storing it is what keeps the runs missed while no worker was alive.
-
 - **A removed task can run once outside its schedule when it's back**, if a worker with the previous file enqueued it during the deploy that removed it, and no other worker has started since. If in doubt, a run too many is better than one too few.
 - **A run can be skipped if a worker with the previous file restarts during the deploy that adds its task**, and then no worker is alive at its time. It's the same as a task that was removed and is back, so it's reported as that.
 
@@ -36,3 +35,4 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 ## Active Job
 
 - **A job run with `perform_now` inside another one that fails and has a `retry_on` is enqueued**, and the outer job goes on as if it had finished. That's how Active Job works with any adapter.
+- **A retry goes back to the queue and priority that the job was enqueued with**, even if they were changed later in its row, as in Solid Queue and GoodJob: Active Job keeps both in the job's data. If no worker serves that queue, the job waits there and keeps the slot of its concurrency key. So after moving the jobs of a queue, keep a worker on it until they're done. `retry!` does keep the changes.
