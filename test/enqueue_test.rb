@@ -30,6 +30,15 @@ class EnqueueTest < SteamQueue::TestCase
     assert jobs.all?(&:successfully_enqueued?)
   end
 
+  test "a job without the name of a queue goes to the default one" do
+    [ nil, "", " " ].each do |name|
+      RecordJob.new("a").tap { |job| job.queue_name = name }.enqueue
+      ActiveJob.perform_all_later(RecordJob.new("a").set(queue: name))
+    end
+    assert_equal [ "default" ], Job.distinct.pluck(:queue)
+    assert_equal 6, Job.count
+  end
+
   test "stores arguments with null bytes" do
     RecordJob.perform_later("a\0b")
     assert_equal %w[ ready ], states

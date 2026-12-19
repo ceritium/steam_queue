@@ -97,7 +97,7 @@ module SteamQueue
           recorded = SteamQueue.record_arguments && active_job.class.log_arguments?
 
           {
-            active_job_id: active_job.job_id, queue: active_job.queue_name || "default", priority: active_job.priority || 0,
+            active_job_id: active_job.job_id, queue: active_job.queue_name.presence || "default", priority: active_job.priority || 0,
             key: key, key_limit: limit, run_at: scheduled_at, payload: data, state: initial_state(key, scheduled_at),
             recorded_payload: recorded ? nil : data.except("arguments")
           }
