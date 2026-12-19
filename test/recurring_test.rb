@@ -203,6 +203,74 @@ class RecurringTest < SteamQueue::TestCase
     assert_equal 3, Job.count
   end
 
+  class FailingJob < ApplicationJob
+    def perform = raise("boom\nat line 2")
+  end
+
+  test "each run is linked to its job" do
+    recurring.tap(&:sync).tap { miss_runs }.enqueue_due
+    run = Record.first.runs.sole
+    assert_equal [ Job.sole, "ready" ], [ run.job, run.status ]
+    assert_in_delta 3.days.ago, run.run_at, 60
+    drain
+    assert_equal [ nil, "succeeded" ], [ run.job, run.status ]
+
+    recurring(class: "RecurringTest::FailingJob", args: []).tap(&:sync).tap { miss_runs }.enqueue_due
+    drain
+    run = Record.first.runs.first
+    assert_equal "failed", run.status
+    assert_match(/boom/, run.error)
+    SteamQueue::ExecutionRecord.delete_all
+    assert_equal [ "failed", nil ], Record.first.runs.map(&:status)
+  end
+
+  test "the last runs of each task are kept" do
+    silence_constant(SteamQueue::Recurring::Run, :KEPT, 3) do
+      tasks = SteamQueue::Recurring.new(%w[ a b ].index_with { { class: "RecordJob", args: "a", schedule: "every hour" } }).tap(&:sync)
+      Record.where(key: "b").update_all("next_run_at = now()")
+      tasks.enqueue_due
+      5.times { Record.where(key: "a").update_all("next_run_at = now()"); tasks.enqueue_due }
+      assert_equal [ [ 6, 5, 4 ], [ 1 ] ], %w[ a b ].map { |key| Record.find(key).runs.ids }
+    end
+  end
+
+  class AbortedJob < ApplicationJob
+    before_enqueue { throw :abort }
+    def perform = nil
+  end
+
+  test "a run whose job isn't enqueued isn't recorded" do
+    recurring(class: "RecurringTest::AbortedJob", args: []).tap(&:sync).tap { miss_runs }.enqueue_due
+    assert_operator Record.first.next_run_at, :>, Time.now
+    assert_empty Record.first.runs
+  end
+
+  test "shows the tasks and their runs" do
+    assert_match(/no recurring tasks/, shown)
+    recurring(class: "RecurringTest::FailingJob", args: []).tap(&:sync).tap { miss_runs }.enqueue_due
+    drain
+    assert_match(/\ATASK +SCHEDULE +NEXT RUN +LAST RUN +STATUS\ntask +0 3 \* \* \* +20\S+ 03:00:00 \S+ +20.* failed\n\z/, shown)
+    assert_match(/\ARUN +ENQUEUED +STATUS +ERROR\n20\S+ \S+ \S+ +20\S+ \S+ \S+ +failed +RuntimeError: boom\n\z/, shown("task"))
+    assert_match(/no recurring task other/, shown("other"))
+
+    Job.failed.delete_all
+    SteamQueue::ExecutionRecord.delete_all
+    miss_runs
+    assert_match(/overdue since 20.* finished$/, shown)
+    SteamQueue::Recurring.new({}).sync
+    assert_match(/removed at 20/, shown)
+  end
+
+  def shown(*arguments) = capture_io { SteamQueue::CLI.start([ "recurring", *arguments ], env: "test") }.first
+
+  def silence_constant(owner, name, value)
+    original = owner.const_get(name)
+    silence_warnings { owner.const_set(name, value) }
+    yield
+  ensure
+    silence_warnings { owner.const_set(name, original) }
+  end
+
   test "a file can have templates next to the environments" do
     template = { "class" => "RecordJob", "queue" => "low" }
     Tempfile.create([ "recurring", ".yml" ]) do |file|

@@ -23,6 +23,7 @@ module SteamQueue
   autoload :FiberPool, "steam_queue/fiber_pool"
   autoload :Queues, "steam_queue/queues"
   autoload :Recurring, "steam_queue/recurring"
+  autoload :RecurringReport, "steam_queue/recurring_report"
   autoload :Configuration, "steam_queue/configuration"
   autoload :Supervisor, "steam_queue/supervisor"
   autoload :Worker, "steam_queue/worker"

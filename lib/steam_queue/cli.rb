@@ -7,6 +7,8 @@ module SteamQueue
 
     class << self
       def start(argv, env: Rails.env)
+        return show_recurring(argv[1]) if argv.first == "recurring"
+
         workers = workers(argv, env)
         return Supervisor.new(workers).run if workers.many?
 
@@ -28,6 +30,10 @@ module SteamQueue
       end
 
       private
+        def show_recurring(key)
+          puts key ? RecurringReport.new.runs(key) : RecurringReport.new.tasks
+        end
+
         def existing(path)
           path if File.exist?(path)
         end
@@ -35,7 +41,7 @@ module SteamQueue
         def parse(argv)
           {}.tap do |options|
             OptionParser.new do |parser|
-              parser.banner = "Usage: steam_queue [options]"
+              parser.banner = "Usage: steam_queue [options]\n       steam_queue recurring [TASK]  Shows the recurring tasks, or the last runs of one"
               parser.separator "\nRuns the workers in a file:"
               parser.on("-c", "--config FILE", "Default: #{DEFAULT_CONFIG_FILE}, if it exists") { |value| options[:config_file] = value }
               parser.separator "\nOr a single worker, ignoring the default file:"

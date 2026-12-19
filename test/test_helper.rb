@@ -57,7 +57,7 @@ class SteamQueue::TestCase < ActiveSupport::TestCase
     ActiveRecord::Base.with_connection do |connection|
       # The last queries of the workers that a test killed would deadlock with TRUNCATE
       wait_until { connection.select_value("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'").zero? }
-      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_executions, events RESTART IDENTITY")
+      connection.execute("TRUNCATE steam_queue_jobs, steam_queue_keys, steam_queue_processes, steam_queue_recurring, steam_queue_recurring_runs, steam_queue_executions, events RESTART IDENTITY")
     end
   end
 

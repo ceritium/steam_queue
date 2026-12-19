@@ -159,6 +159,22 @@ A run enqueued more than 5 minutes late, or skipped because its task had been re
 SteamQueue::Recurring::Record.overdue.none?
 ```
 
+To see the tasks, and the last 100 runs of one:
+
+```
+$ bundle exec steam_queue recurring
+TASK            SCHEDULE          NEXT RUN                   LAST RUN                   STATUS
+nightly_report  every day at 3am  2026-12-20 03:00:00 +0100  2026-12-19 03:00:00 +0100  failed
+
+$ bundle exec steam_queue recurring nightly_report
+RUN                        ENQUEUED                   STATUS     ERROR
+2026-12-19 03:00:00 +0100  2026-12-19 03:00:00 +0100  failed     RuntimeError: the report has no data
+2026-12-18 03:00:00 +0100  2026-12-18 03:00:00 +0100  succeeded
+2026-12-17 03:00:00 +0100  2026-12-17 03:00:00 +0100  finished
+```
+
+The status is the one of the job, or the outcome in its [history](#history). `finished` means that its record was already deleted, after a day by default. Failed jobs are kept, so it didn't fail, unless someone deleted it. The same is in `SteamQueue::Recurring::Record` and `SteamQueue::Recurring::Run`. Only the runs enqueued in SteamQueue are recorded.
+
 ## Failures
 
 A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.
@@ -243,6 +259,7 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 
 - Batches, and continuations that keep their progress. Both existed until [a384531](https://github.com/ceritium/steam_queue/commit/a384531), but many of the bugs that the reviews found were in them, so they can wait until the rest is solid. Meanwhile an [`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) job is like any other: Active Job resumes it after an error, but a worker that stops doesn't interrupt it, and its progress isn't saved until it's retried.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
+- A dashboard. The jobs, the history and the runs of the recurring tasks are already in the database.
 - Ractor workers, once Rails supports running applications in ractors.
 
 ## Upgrading

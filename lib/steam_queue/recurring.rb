@@ -19,6 +19,33 @@ module SteamQueue
 
       # For health checks, as nobody reports a run while no worker is alive
       scope :overdue, -> { where(removed_at: nil).where("next_run_at < now() - interval '#{REPORT_AFTER} seconds'") }
+
+      def runs = Run.where(key: key).order(id: :desc)
+    end
+
+    # A run that was enqueued, linked to its job by active_job_id
+    class Run < SteamQueue::Record
+      self.table_name = "steam_queue_recurring_runs"
+      attribute :run_at, Timestamp.new
+      attribute :created_at, Timestamp.new
+
+      # Of each task. By number and not by age, so that there are always some of a monthly task.
+      KEPT = 100
+
+      def self.record(key, run_at, job)
+        create!(key: key, run_at: run_at, active_job_id: job.job_id)
+        where(key: key).where("id <= (?)", where(key: key).order(id: :desc).offset(KEPT).limit(1).select(:id)).delete_all
+      end
+
+      # Only while the job hasn't finished, or if it failed
+      def job = Job.find_by(active_job_id: active_job_id)
+
+      def executions = ExecutionRecord.where(active_job_id: active_job_id).order(:id)
+
+      # The state of the job or the outcome of its last execution. Nil if its record was already deleted.
+      def status = job&.state || executions.last&.outcome
+
+      def error = job&.error || executions.last&.error
     end
 
     # Reported, not raised, when a run is enqueued late or skipped
@@ -156,15 +183,17 @@ module SteamQueue
 
       def run(record, task, schedule, now)
         run_at = record.next_run_at
-        perform_later(task)
+        perform_later(task, run_at)
         schedule(record, schedule, now).save!
         MissedRun.new(task.key, run_at, "was enqueued at #{now.in_time_zone}. Any others missed in between were skipped") if run_at < now - REPORT_AFTER
       end
 
-      def perform_later(task)
+      def perform_later(task, run_at)
         return task.job_class.set(task.options).perform_later(*task.arguments, **task.keywords) unless task.job_class.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
 
-        Job.enqueue_now(task.job_class.new(*task.arguments, **task.keywords).set(task.options))
+        job = task.job_class.new(*task.arguments, **task.keywords).set(task.options)
+        Job.enqueue_now(job)
+        Run.record(task.key, run_at, job) if job.successfully_enqueued?
       end
 
       # From the database's time: on a host whose clock is behind, its own could give the same run again
