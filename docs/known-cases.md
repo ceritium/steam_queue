@@ -14,6 +14,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 ## Concurrency limits
 
 - **An app can deadlock with a worker if a transaction locks a key and then changes a job of that key that is ending.** `set_limit` and giving more priority to a blocked job lock it. After a second PostgreSQL cancels one of the two: usually the worker, which reports `ActiveRecord::Deadlocked` and tries again to mark the job as finished, without running it again, or else the app's transaction. It happens by accident, when a job starts between reading it and changing it, so check its state in the `UPDATE`, as in the README. Locking the key before the job when it ends would only deadlock with the opposite order, and cost a query per job.
+- **A stuck key can wait for the [sweep](adr/0001-sweeping-keys.md), about 10 minutes, if more than 1,000 keys are over their limit at once**, after lowering it. They're marked too, and each heartbeat fills at most 1,000 of the marked keys, usually the same ones. It also takes the app changing the next job of the key just as the one before ends. Choosing them at random would avoid it, but isn't worth a migration.
 
 ## Fiber workers
 
