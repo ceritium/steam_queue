@@ -151,6 +151,14 @@ Schedules are parsed by [Fugit](https://github.com/floraison/fugit), in the appl
 
 The next run is stored in the database and advances in the transaction that enqueues the job, so each run is enqueued once. Runs missed while no worker was alive are enqueued as a single job when one comes back. If workers have different schedules for a task, the last one to start decides.
 
+A task that isn't in the file when a worker starts is marked as removed, and if it comes back it waits for its next run. So give the same file to all the workers, or they mark each other's tasks, which are then skipped if their own workers are down at that time. A worker without a file doesn't mark any.
+
+A run enqueued more than 5 minutes late, or skipped because its task had been removed, goes to `Rails.error` as a `SteamQueue::Recurring::MissedRun`, with its `key` and `run_at`. While no worker is alive nobody can report it, so check it from somewhere else, such as a health check of the web server:
+
+```ruby
+SteamQueue::Recurring::Record.overdue.none?
+```
+
 ## Failures
 
 A job is never lost, and it isn't repeated unless you ask for it. If something goes wrong halfway it fails, and stays in `SteamQueue::Job.failed` with its error until you retry it or delete it.

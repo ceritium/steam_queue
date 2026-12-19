@@ -7,12 +7,28 @@ module SteamQueue
     # The workers with the schedule of the database enqueue each run in about a second. If it takes this long, there are none.
     TAKEOVER_AFTER = 60
     SYNC_RETRY_INTERVAL = 10
+    # More than a deploy takes
+    REPORT_AFTER = 5 * 60
 
     Task = Data.define(:key, :job_class, :arguments, :keywords, :options, :schedule)
 
     class Record < SteamQueue::Record
       self.table_name = "steam_queue_recurring"
       attribute :next_run_at, Timestamp.new
+      attribute :removed_at, Timestamp.new
+
+      # For health checks, as nobody reports a run while no worker is alive
+      scope :overdue, -> { where(removed_at: nil).where("next_run_at < now() - interval '#{REPORT_AFTER} seconds'") }
+    end
+
+    # Reported, not raised, when a run is enqueued late or skipped
+    class MissedRun < StandardError
+      attr_reader :key, :run_at
+
+      def initialize(key, run_at, reason)
+        @key, @run_at = key, run_at
+        super("The run of the recurring task #{key} at #{run_at.in_time_zone} #{reason}")
+      end
     end
 
     # Either the tasks themselves or the tasks under each environment
@@ -30,18 +46,19 @@ module SteamQueue
     def self.task?(value) = value.is_a?(Hash) && (value.key?("schedule") || value.key?("class"))
     private_class_method :task?
 
+    # Without a configuration, not even an empty one, it doesn't know which tasks were removed
     def initialize(config)
+      @configured = !config.nil?
       @tasks = config.to_h { |key, options| [ key.to_s, build(key.to_s, options.symbolize_keys) ] }
       @unsynced = @tasks.values
     end
 
-    # A task keeps its next run unless it's new or its schedule changed
+    # A task keeps its next run unless it's new, it was removed or its schedule changed
     def sync
-      return if @unsynced.empty?
+      return unless @configured
 
       @next_sync = monotonic_now + SYNC_RETRY_INTERVAL
-      # Removed from the configuration a while ago, not just unknown to this version during a deploy
-      Record.where.not(key: @tasks.keys).where("next_run_at < now() - interval '7 days'").delete_all
+      Record.where.not(key: @tasks.keys).where(removed_at: nil).update_all("removed_at = now()")
 
       # Not the host's clock, as in #schedule
       now = Functions.call("now()")
@@ -89,15 +106,29 @@ module SteamQueue
 
       def sync_task(task, now)
         record = Record.create_or_find_by!(key: task.key) { |new| schedule(new, task.schedule, now) }
-        return if record.schedule == task.schedule
+        return if record.schedule == task.schedule && !record.removed_at
 
-        record.with_lock do
-          next if record.schedule == task.schedule
+        report_missed do
+          record.with_lock do
+            next if record.schedule == task.schedule && !record.removed_at
 
-          perform_later(task) if due.exists?(key: task.key)
-          # Not the time given, which is old if it waited for the lock
-          schedule(record, task.schedule, Functions.call("clock_timestamp()")).save!
+            # Not the time given, which is old if it waited for the lock
+            now = Functions.call("clock_timestamp()")
+            run_at, removed_at = record.next_run_at, record.removed_at
+            if removed_at || run_at > now
+              schedule(record, task.schedule, now).save!
+              MissedRun.new(task.key, run_at, "was skipped, as the task was removed at #{removed_at.in_time_zone}") if run_at <= now
+            else
+              run(record, task, task.schedule, now)
+            end
+          end
         end
+      end
+
+      # Once it's committed
+      def report_missed
+        missed = yield
+        SteamQueue.report(missed) if missed
       end
 
       def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
@@ -109,17 +140,25 @@ module SteamQueue
       # The job and the next run are committed together, so each run is enqueued exactly once.
       # Several missed runs are enqueued as a single one.
       def enqueue(key)
-        Record.transaction do
-          if record = due.lock("FOR UPDATE SKIP LOCKED").select("*, now() AS database_now").find_by(key: key)
+        report_missed do
+          Record.transaction do
+            record = due.lock("FOR UPDATE SKIP LOCKED").select("*, now() AS database_now").find_by(key: key) or next
             task = @tasks[key]
             # Another worker has a newer configuration, or an older one, during a deploy. The last one to start decides the
             # schedule, even if it's gone, e.g. because the deploy was rolled back.
             next if record.schedule != task.schedule && record.next_run_at > record.database_now - TAKEOVER_AFTER
 
-            perform_later(task)
-            schedule(record, record.schedule, record.database_now).save!
+            # Even if it's marked as removed: during a deploy, a worker with the previous configuration can do it
+            run(record, task, record.schedule, record.database_now)
           end
         end
+      end
+
+      def run(record, task, schedule, now)
+        run_at = record.next_run_at
+        perform_later(task)
+        schedule(record, schedule, now).save!
+        MissedRun.new(task.key, run_at, "was enqueued at #{now.in_time_zone}. Any others missed in between were skipped") if run_at < now - REPORT_AFTER
       end
 
       def perform_later(task)
@@ -132,6 +171,7 @@ module SteamQueue
       def schedule(record, schedule, from)
         record.schedule = schedule
         record.next_run_at = next_time(schedule, from)
+        record.removed_at = nil
         record
       end
 

@@ -22,7 +22,7 @@ module SteamQueue
     attr_writer :supervisor_pid
 
     def initialize(queues: "*", threads: nil, fibers: nil, polling_interval: 0.1, shutdown_timeout: 25,
-                   heartbeat_interval: 10, alive_threshold: 60, recurring: {})
+                   heartbeat_interval: 10, alive_threshold: 60, recurring: nil)
       raise ArgumentError, "Choose either threads or fibers" if threads && fibers
       { polling_interval:, shutdown_timeout:, heartbeat_interval:, alive_threshold: }.each do |name, value|
         raise ArgumentError, "#{name} must be a number of seconds, got #{value.inspect}" unless value.is_a?(Numeric) && !value.negative?

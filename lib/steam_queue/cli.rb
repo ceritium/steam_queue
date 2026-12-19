@@ -22,7 +22,7 @@ module SteamQueue
 
         config_file = files[:config_file] || existing(DEFAULT_CONFIG_FILE) if options.empty?
         recurring_file = files[:recurring_file] || existing(DEFAULT_RECURRING_FILE)
-        recurring = recurring_file ? Recurring.from_file(recurring_file, env) : {}
+        recurring = Recurring.from_file(recurring_file, env) if recurring_file
 
         (config_file ? Configuration.workers_from_file(config_file, env) : [ options ]).map { |worker| { recurring:, **worker } }
       end

@@ -11,6 +11,10 @@ class RecurringTest < SteamQueue::TestCase
     SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "args" => "a", "schedule" => schedule, **options.stringify_keys })
   end
 
+  def reported(&)
+    [].tap { |errors| stub(SteamQueue, :report, ->(error) { errors << error }, &) }
+  end
+
   def miss_runs = Record.update_all("next_run_at = now() - interval '3 days'")
 
   test "a run missed while every worker was down is enqueued once when one comes back" do
@@ -141,6 +145,62 @@ class RecurringTest < SteamQueue::TestCase
     tasks.instance_variable_set(:@next_sync, 0)
     tasks.enqueue_due
     assert_equal 1, Record.count
+  end
+
+  test "a task that was removed waits for its next run when it's back" do
+    { "others remain" => { "other" => { "class" => "RecordJob", "args" => "b", "schedule" => "0 3 * * *" } }, "none remain" => {} }.each do |name, rest|
+      recurring.sync
+      SteamQueue::Recurring.new(rest).sync
+      assert Record.find("task").removed_at, name
+      miss_runs
+
+      reports = reported { recurring.tap(&:sync).enqueue_due }
+      assert_equal 0, Job.count, name
+      assert_nil Record.find("task").removed_at, name
+      assert_operator Record.find("task").next_run_at, :>, Time.now, name
+      assert_match(/\AThe run of the recurring task task at .* was skipped, as the task was removed at/, reports.sole.message, name)
+      Record.delete_all
+    end
+  end
+
+  test "a task that's back before its next run doesn't miss any" do
+    recurring.sync
+    SteamQueue::Recurring.new({}).sync
+    assert_empty reported { recurring.sync }
+    assert_nil Record.first.removed_at
+  end
+
+  test "a worker without a configuration doesn't remove the tasks of the others" do
+    recurring.sync
+    with_worker { wait_until { SteamQueue::ProcessRecord.any? } }
+    assert_nil Record.first.removed_at
+  end
+
+  test "a worker with the previous configuration that starts during a deploy doesn't stop a new task" do
+    tasks = recurring.tap(&:sync)
+    SteamQueue::Recurring.new({}).sync
+    Record.update_all("next_run_at = now()")
+    assert_empty reported { tasks.enqueue_due }
+    assert_equal 1, Job.count
+    assert_nil Record.first.removed_at
+  end
+
+  test "reports the runs that are enqueued late" do
+    tasks = recurring.tap(&:sync)
+    Record.update_all("next_run_at = now() - interval '4 minutes'")
+    assert_empty reported { tasks.enqueue_due }
+
+    assert_empty Record.overdue
+
+    miss_runs
+    assert_equal 1, Record.overdue.count
+    run_at = Record.first.next_run_at
+    missed = reported { tasks.enqueue_due }.sole
+    assert_equal [ SteamQueue::Recurring::MissedRun, "task", run_at ], [ missed.class, missed.key, missed.run_at ]
+    assert_match(/was enqueued at/, missed.message)
+    miss_runs
+    assert_equal 1, reported { recurring(schedule: "0 4 * * *").sync }.size
+    assert_equal 3, Job.count
   end
 
   test "a file can have templates next to the environments" do

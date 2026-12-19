@@ -1,0 +1,7 @@
+class UpgradeSteamQueueTo6 < ActiveRecord::Migration[<%= ActiveRecord::Migration.current_version %>]
+  def change
+    add_column :steam_queue_recurring, :removed_at, :timestamptz
+    change_table_comment :steam_queue_jobs, from: "SteamQueue 5", to: "SteamQueue 6"
+    reversible { |direction| direction.up { SteamQueue::Functions.install } }
+  end
+end
