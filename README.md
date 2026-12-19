@@ -133,6 +133,14 @@ SteamQueue.set_limit("SyncJob/42", nil) # back to the jobs' limit
 
 Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs that already have a slot. `set_limit` locks the key until the transaction commits, so call it outside long ones. So does giving more priority to a blocked job.
 
+To change the priority of the jobs that wait for a slot, check in the same query that they still do:
+
+```ruby
+SteamQueue::Job.where(key: "SyncJob/42", state: :blocked).update_all(priority: -1)
+```
+
+A transaction that also changes one that has started meanwhile [can deadlock](docs/known-cases.md#concurrency-limits) with the worker.
+
 To remove jobs use `destroy`, which leaves those that have a slot alone. If `delete_all` or SQL deletes one of them, those waiting for its slot can wait for about 10 minutes.
 
 ## Recurring jobs
