@@ -284,6 +284,28 @@ Migrate before you deploy the workers: the new ones don't start until the tables
 
 Create the tables only in the schema that all the tenants share, e.g. `public`, and keep it in their `search_path`. A job that changes the `search_path` must restore it, as any other job can get its connection later.
 
+## Benchmark
+
+Jobs per second, and the median latency of an idle worker:
+
+| | SteamQueue | Solid Queue | GoodJob | GoodJob, `skiplocked` |
+|---|---:|---:|---:|---:|
+| Enqueue one by one | 7,688 | 2,437 | 2,601 | 2,594 |
+| Enqueue one by one, with a concurrency key | 7,754 | 1,802 | 2,500 | 2,565 |
+| Enqueue in batches of 1,000 | 28,638 | 11,534 | 9,008 | 8,986 |
+| Run, 1 process × 5 threads | 4,833 | 1,141 | 572 | 736 |
+| Run, 4 processes × 5 threads | 8,851 | 2,269 | 1,001 | 1,325 |
+| Run 50 ms jobs, 100 fibers | 1,769 | 1,043 | — | — |
+| Run, limit 1 on each of 100 keys, 4 × 5 | 5,806 | 865 | 604 | 672 |
+| Run, limit 1 on a single key, 4 × 5 | 1,423 | 231 | 186 | 198 |
+| Latency | 50 ms | 56 ms | 7 ms | 8 ms |
+
+GoodJob has no fibers, and uses `LISTEN`/`NOTIFY` by default. With [it enabled](#latency) the latency of SteamQueue is about 5 ms, and it enqueues about 5,200 jobs per second one by one.
+
+Except the 50 ms ones the jobs are empty, so this is what the queue itself costs: with real jobs the difference is much smaller. Median of 3 runs on 2026-12-19, on an Apple M1 laptop that also ran PostgreSQL 17.8, with Ruby 4.0.10, Rails 8.1.4.1, Solid Queue 1.7.2 and GoodJob 4.24.2. All of them keep the history of the jobs.
+
+`benchmark/run.rb` repeats it, and `benchmark/backlog.rb` measures a queue with millions of jobs waiting.
+
 ## Development
 
 To change the tables or `functions.sql`, add a migration to `lib/generators/steam_queue/migrations` that also sets the new version in the comment of `steam_queue_jobs` and runs `SteamQueue::Functions.install`. The workers of the previous version must work with the new functions: add arguments with a default value, and columns at the end.
@@ -293,8 +315,6 @@ createdb steam_queue_test
 bundle exec rake test             # DATABASE_URL to use another database, which is wiped
 TIMES=5 bundle exec rake stress   # heavier stress test, showing its progress
 ```
-
-`benchmark/run.rb` compares it with Solid Queue and GoodJob, and `benchmark/backlog.rb` measures a queue with millions of jobs waiting.
 
 ## License
 
