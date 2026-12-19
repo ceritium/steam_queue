@@ -20,6 +20,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 
 - **Killing its thread and avoiding that it dies**, e.g. with a `return` in an `ensure`. Active Record rolls back the transactions of the next jobs of that thread. With a plain `Thread.exit` only that job fails.
 - **Calling `fork` without a block**, as the child goes on as if it was the worker. Use a block, or `exit!`.
+- **Calling `clear_all_connections!`**, which closes the ones of the whole process. Rails waits up to 10 seconds for the rest to be free, and the worker runs nothing meanwhile. Then it closes them anyway: if another job had a transaction open, what it did is lost, and what it does next is committed query by query. It's the same in any process with threads.
 - **Calling `connecting_to`**, which Rails advises against: the next jobs of the thread use the same role. `connected_to` with a block is fine.
 - **Opening a transaction with SQL (`BEGIN`) and rescuing a `Timeout` that cuts off one of its queries.** It's rolled back, and the job counts as succeeded. Use `transaction`.
 - **Leaving another `search_path`, if the tables of the queue are in that schema too**, e.g. with Apartment and `switch!`. The job is finished in the wrong tables, so it's run again every 10 seconds. `switch` with a block is fine.
