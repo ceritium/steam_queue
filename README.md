@@ -214,7 +214,7 @@ class ImportJob < ApplicationJob
 end
 ```
 
-`SteamQueue::Interrupted` is for both. They aren't `StandardError`s, so a generic `retry_on StandardError` doesn't repeat these jobs.
+`SteamQueue::Interrupted` is for both. Use it if the reason doesn't matter, as a deploy also counts as `WorkerDied` if the platform kills the worker before its [`shutdown_timeout`](#stopping). They aren't `StandardError`s, so a generic `retry_on StandardError` doesn't repeat these jobs.
 
 - How long a worker waits for its jobs before it stops is the [`shutdown_timeout`](#stopping).
 - A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).

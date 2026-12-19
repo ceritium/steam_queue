@@ -20,6 +20,10 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **A job can stop the reactor, and its worker with it**, if a task that it starts with `Async` or `Fiber.schedule` raises something that isn't a `StandardError`, like `NotImplementedError`. No job is lost nor repeated: those running are interrupted.
 - **When the reactor stops, some of its jobs fail with `Async::Cancel`** instead of `SteamQueue::Interrupted`, so a `retry_on` for the latter doesn't retry them. They stay in `SteamQueue::Job.failed`.
 
+## Stopping
+
+- **A job cut off by a shutdown can get `WorkerDied` instead of `WorkerStopped`**, if the platform kills the worker before its `shutdown_timeout`, or if the job takes more than 5 seconds to die, e.g. in an `ensure`. Nobody is left to release it, so another worker does when it misses the heartbeats, 60 seconds by default, and the job keeps its slot meanwhile. It isn't lost nor repeated. Solid Queue doesn't tell the first case from a crash either. Storing that the worker was stopping would take a column, and the job would be cut off anyway: give it more time, or handle `SteamQueue::Interrupted`.
+
 ## Mistakes of a job that affect others
 
 - **Killing its thread and avoiding that it dies**, e.g. with a `return` in an `ensure`. Active Record rolls back the transactions of the next jobs of that thread. With a plain `Thread.exit` only that job fails.
