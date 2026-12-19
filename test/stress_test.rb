@@ -1,6 +1,6 @@
 require "test_helper"
 
-# Real worker processes killed at random while transactions enqueue with crossed keys and limits change.
+# Real worker processes killed at random while transactions enqueue with crossed keys, limits and priorities change.
 # Triggers log every limit and granted slot, so the check doesn't depend on the code under test.
 class StressTest < SteamQueue::TestCase
   KEYS = 10
@@ -36,7 +36,7 @@ class StressTest < SteamQueue::TestCase
       CREATE INDEX ON stress_runs (key, started_at);
       CREATE INDEX ON stress_limits (key, at);
       CREATE OR REPLACE FUNCTION stress_log_limit() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN INSERT INTO stress_limits (key, value) VALUES (NEW.key, coalesce(NEW.limit_override, NEW.job_limit)); RETURN NULL; END $$;
+        BEGIN INSERT INTO stress_limits (key, value) VALUES (NEW.key, NEW.job_limit); RETURN NULL; END $$;
       CREATE OR REPLACE FUNCTION stress_log_grant() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN INSERT INTO stress_grants (job_id) VALUES (NEW.id); RETURN NULL; END $$;
       CREATE TRIGGER stress_limit AFTER INSERT OR UPDATE ON steam_queue_keys FOR EACH ROW EXECUTE FUNCTION stress_log_limit();
@@ -66,7 +66,7 @@ class StressTest < SteamQueue::TestCase
 
   test "detects slots granted over the limit" do
     execute SteamQueue::Functions::SQL[/CREATE OR REPLACE FUNCTION steam_queue_fill.*?\$\$;/m]
-      .tap { |sql| sql.sub!("coalesce(this.limit_override, this.job_limit) - held", '\0 + 1') || flunk }
+      .tap { |sql| sql.sub!("SELECT job_limit - (", "SELECT job_limit + 1 - (") || flunk }
     assert_raises(Minitest::Assertion) { stress threads: 5 }
   ensure
     SteamQueue::Functions.install
@@ -89,11 +89,10 @@ class StressTest < SteamQueue::TestCase
 
       while producers.any?(&:alive?) || killer.alive?
         show_progress(deaths.size)
-        SteamQueue.set_limit("#{job_class.name}/#{rand(KEYS)}", [ nil, 0, 1, 2, 4 ].sample)
+        Job.blocked.where(key: "#{job_class.name}/#{rand(KEYS)}").update_all("priority = floor(random() * 5)")
         sleep 0.01
       end
       (producers + [ killer ]).each(&:join)
-      KEYS.times { |key| SteamQueue.set_limit("#{job_class.name}/#{key}", nil) }
       wait_until(60) do
         show_progress(deaths.size)
         Job.where.not(state: :failed).none?

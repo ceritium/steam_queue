@@ -47,15 +47,6 @@ module SteamQueue
     # Called with the error and the SteamQueue::Job when a job fails, once it's committed. By default it goes to Rails.error.
     attr_accessor :on_failure
 
-    # Overrides the limit its jobs give to a key; 0 pauses it and nil removes the override.
-    # Holds the key's lock until commit, so avoid calling it inside a long transaction.
-    def set_limit(key, limit)
-      Concurrency.validate_limit!(limit) unless limit.nil?
-      Functions.ensure!
-      Functions.call("steam_queue_set_limit(?::text, ?::int)::text", key, limit)
-      nil
-    end
-
     # Polling would fill the development log
     def silence(&)
       logger = ActiveRecord::Base.logger

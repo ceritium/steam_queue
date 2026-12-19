@@ -53,22 +53,6 @@ class BacklogTest < SteamQueue::TestCase
     end
   end
 
-  test "handing a slot over, with an old transaction that keeps the finished jobs of the key from being vacuumed" do
-    with_old_transaction do
-      insert :blocked, key: "'k'", key_limit: 1
-      SteamQueue.set_limit("k", 1)
-      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
-      after, next_id = [ 0, 0 ], 1
-      run = proc do
-        id, priority = Job.claim(process_id, [ "*" ], 1, after: Hash.new(after), granted: [ next_id ]).sole.values_at(0, 2)
-        after, next_id = [ priority, id ], Job.finish(id, process_id)
-      end
-      3000.times(&run)
-      # Each one reads the jobs finished since the last count, which is about 1 of every 64
-      assert_reads_few_rows(200 * 500) { 200.times(&run) }
-    end
-  end
-
   class SlowRecordJob < RecordJob
     def perform(name) = sleep(0.02).then { super }
   end
@@ -91,7 +75,8 @@ class BacklogTest < SteamQueue::TestCase
 
   test "granting slots" do
     insert :blocked, key: "'k'", key_limit: 1
-    assert_reads_few_rows { SteamQueue.set_limit("k", 5) }
+    execute "INSERT INTO steam_queue_keys (key, job_limit, recount) VALUES ('k', 5, true)"
+    assert_reads_few_rows { SteamQueue::ProcessRecord.reap(60) }
     assert_equal 5, Job.ready.count
 
     process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)

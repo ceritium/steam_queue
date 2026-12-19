@@ -4,7 +4,7 @@ module SteamQueue
   module Functions
     class Outdated < StandardError; end
 
-    VERSION = 6
+    VERSION = 7
     SQL = File.read(File.expand_path("functions.sql", __dir__))
 
     class << self
@@ -36,13 +36,13 @@ module SteamQueue
       end
 
       # CREATE OR REPLACE can't change what a function returns, and leaves the old one if its arguments change.
-      # The trigger function has neither, and dropping it would lock the table.
-      def drop(except: "steam_queue_reprioritize")
+      # CASCADE is for the trigger of the versions before 7.
+      def drop
         names = Record.with_connection { |c| c.select_values(<<~SQL) }
-          SELECT oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%' AND proname <> '#{except}'
+          SELECT oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%'
             AND pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('steam_queue_jobs'))
         SQL
-        execute "DROP FUNCTION #{names.join(", ")}" if names.any?
+        execute "DROP FUNCTION #{names.join(", ")} CASCADE" if names.any?
       end
 
       def call(function, *binds)
@@ -59,9 +59,7 @@ module SteamQueue
         # Of the tables and of the functions, 0 if they don't exist
         def versions
           comments = Record.with_connection { |c| c.uncached { c.select_rows(<<~SQL).first } }
-            SELECT obj_description(to_regclass('steam_queue_jobs'), 'pg_class'),
-              CASE WHEN EXISTS (SELECT FROM pg_trigger WHERE tgname = 'steam_queue_reprioritize' AND tgrelid = to_regclass('steam_queue_jobs'))
-                THEN obj_description(to_regproc('steam_queue_admit'), 'pg_proc') END
+            SELECT obj_description(to_regclass('steam_queue_jobs'), 'pg_class'), obj_description(to_regproc('steam_queue_admit'), 'pg_proc')
           SQL
           comments.map { |comment| comment.to_s[/\ASteamQueue (\d+)\z/, 1].to_i }
         end

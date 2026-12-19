@@ -6,14 +6,14 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "9433c79d8977e85b", 5 => "61b4b48a3c0fc364", 6 => "61b4b48a3c0fc364" }
+  DIGESTS = { 1 => "e5b549f915b39e23", 2 => "50dfaae46010032f", 3 => "fce52c5be4daf2dd", 4 => "9433c79d8977e85b", 5 => "61b4b48a3c0fc364", 6 => "61b4b48a3c0fc364", 7 => "710f74590b66131d" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 
   # Rolled back at the end, as the DDL of PostgreSQL is transactional
   def upgrading
     sql = Functions::SQL.sub("steam_queue_in_use(k text) RETURNS TABLE(slots boolean, blocked boolean)", "steam_queue_in_use(k text) RETURNS TABLE(slots boolean, blocked boolean, note text)")
-      .sub("(blocked_from_priority, blocked_from_id))\n  FROM steam_queue_keys", "(blocked_from_priority, blocked_from_id)), note\n  FROM steam_queue_keys")
+      .sub("WHERE key = k AND state = 2)\n$$;", "WHERE key = k AND state = 2), (SELECT note FROM steam_queue_keys WHERE key = k)\n$$;")
     ActiveRecord::Base.transaction do
       gem_version(NEXT, sql) { yield }
       raise ActiveRecord::Rollback
@@ -87,7 +87,7 @@ class UpgradeTest < SteamQueue::TestCase
     upgrading do
       migrate
       Job.lease_connection.change_table_comment :steam_queue_jobs, "SteamQueue #{CURRENT}"
-      original = Functions::SQL.sub(", note text)", ")").sub(", note\n", "\n")
+      original = Functions::SQL.sub(", note text)", ")").sub(", (SELECT note FROM steam_queue_keys WHERE key = k)\n", "\n")
       gem_version(CURRENT, original) { Functions.ensure! }
       assert_equal [ CURRENT ] * 2, versions
     end
@@ -99,6 +99,32 @@ class UpgradeTest < SteamQueue::TestCase
       assert_equal [ CURRENT, 0 ], versions
       Functions.ensure!
       assert_equal [ CURRENT ] * 2, versions
+      raise ActiveRecord::Rollback
+    end
+  end
+
+  test "workers replace the functions of a version before 7, which had a trigger" do
+    ActiveRecord::Base.transaction do
+      Job.lease_connection.execute(<<~SQL)
+        CREATE FUNCTION steam_queue_reprioritize() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+        CREATE TRIGGER steam_queue_reprioritize AFTER UPDATE ON steam_queue_jobs FOR EACH ROW EXECUTE FUNCTION steam_queue_reprioritize();
+        COMMENT ON FUNCTION steam_queue_admit IS 'SteamQueue 6';
+      SQL
+      Functions.ensure!
+      assert_equal [ CURRENT ] * 2, versions
+      assert_equal 0, Functions.call("count(*) FROM pg_trigger WHERE tgrelid = 'steam_queue_jobs'::regclass")
+      raise ActiveRecord::Rollback
+    end
+  end
+
+  test "version 7 takes away the limits set with set_limit" do
+    ActiveRecord::Base.transaction do
+      LimitedJob.perform_later("a")
+      MIGRATIONS.last.new.migrate(:down)
+      Job.lease_connection.execute("UPDATE steam_queue_jobs SET state = 2; INSERT INTO steam_queue_keys (key, job_limit, limit_override) VALUES ('LimitedJob/a', 1, 0)")
+      MIGRATIONS.last.new.migrate(:up)
+      SteamQueue::ProcessRecord.reap(60)
+      assert_equal %w[ ready ], states
       raise ActiveRecord::Rollback
     end
   end

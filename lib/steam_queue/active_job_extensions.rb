@@ -19,15 +19,6 @@ module SteamQueue
         error ? raise(error, error.message, []) : super
       end
 
-      # A retry_on for the error of its arguments, even as the cause of another, would repeat the job
-      def deserialize_arguments_if_needed
-        super
-      rescue
-        raise unless error = steam_queue_execution&.interruption
-
-        raise error, error.message, [], cause: nil
-      end
-
     # Events of the errors that a job handles with retry_on or discard_on
     { "enqueue_retry.active_job" => :retried, "retry_stopped.active_job" => :discarded, "discard.active_job" => :discarded }.each do |event, outcome|
       ActiveSupport::Notifications.subscribe(event) do |*, payload|

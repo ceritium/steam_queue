@@ -13,7 +13,6 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 
 ## Concurrency limits
 
-- **An app can deadlock with a worker if a transaction locks a key and then changes a job of that key that is ending.** `set_limit` and giving more priority to a blocked job lock it. After a second PostgreSQL cancels one of the two: usually the worker, which reports `ActiveRecord::Deadlocked` and tries again to mark the job as finished, without running it again, or else the app's transaction. It happens by accident, when a job starts between reading it and changing it, so check its state in the `UPDATE`, as in the README. Locking the key before the job when it ends would only deadlock with the opposite order, and cost a query per job.
 - **A stuck key can wait for the [sweep](adr/0001-sweeping-keys.md), about 10 minutes, if more than 1,000 keys are over their limit at once**, after lowering it. They're marked too, and each heartbeat fills at most 1,000 of the marked keys, usually the same ones. It also takes the app changing the next job of the key just as the one before ends. Choosing them at random would avoid it, but isn't worth a migration.
 
 ## Fiber workers
@@ -21,9 +20,11 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **A job can stop the reactor, and its worker with it**, if a task that it starts with `Async` or `Fiber.schedule` raises something that isn't a `StandardError`, like `NotImplementedError`. No job is lost nor repeated: those running are interrupted.
 - **When the reactor stops, some of its jobs fail with `Async::Cancel`** instead of `SteamQueue::Interrupted`, so a `retry_on` for the latter doesn't retry them. They stay in `SteamQueue::Job.failed`.
 
-## Stopping
+## Workers that stop or die
 
 - **A job cut off by a shutdown can get `WorkerDied` instead of `WorkerStopped`**, if the platform kills the worker before its `shutdown_timeout`, or if the job takes more than 5 seconds to die, e.g. in an `ensure`. Nobody is left to release it, so another worker does when it misses the heartbeats, 60 seconds by default, and the job keeps its slot meanwhile. It isn't lost nor repeated. Solid Queue doesn't tell the first case from a crash either. Storing that the worker was stopping would take a column, and the job would be cut off anyway: give it more time, or handle `SteamQueue::Interrupted`.
+- **A job can end well and stay failed with `WorkerDied`**, if its worker comes back after it was given up for dead, e.g. because the computer slept for more than 60 seconds. That error always means that nobody knows whether the job ended. Accepting the late result took a column, and only helped if the job hadn't been retried yet.
+- **An interrupted job whose arguments can't be loaded gets `ActiveJob::DeserializationError`**, not `WorkerDied`. A `retry_on` for it can repeat the job, if they load the next time.
 
 ## Mistakes of a job that affect others
 

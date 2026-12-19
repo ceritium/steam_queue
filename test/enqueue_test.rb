@@ -47,7 +47,6 @@ class EnqueueTest < SteamQueue::TestCase
   test "rejects an invalid limit" do
     [ -1, 1.5, nil, "2" ].each do |limit|
       assert_raises(ArgumentError) { LimitedJob.perform_later("a", limit) }
-      assert_raises(ArgumentError) { SteamQueue.set_limit("LimitedJob/a", limit) } if limit
     end
   end
 

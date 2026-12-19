@@ -123,23 +123,9 @@ class SyncJob < ApplicationJob
 end
 ```
 
-`key` and `to` are evaluated when enqueueing, with the job's arguments. Keys are scoped to the class: `SyncJob/42`. A `nil` key doesn't limit the job. The most recently enqueued job sets the limit of its key.
+`key` and `to` are evaluated when enqueueing, with the job's arguments. Keys are scoped to the class: `SyncJob/42`. A `nil` key doesn't limit the job.
 
-```ruby
-SteamQueue.set_limit("SyncJob/42", 5)   # overrides the jobs' limit
-SteamQueue.set_limit("SyncJob/42", 0)   # pauses the key
-SteamQueue.set_limit("SyncJob/42", nil) # back to the jobs' limit
-```
-
-Raising a limit unblocks jobs right away. Lowering it doesn't interrupt the jobs that already have a slot. `set_limit` locks the key until the transaction commits, so call it outside long ones. So does giving more priority to a blocked job.
-
-To change the priority of the jobs that wait for a slot, check in the same query that they still do:
-
-```ruby
-SteamQueue::Job.where(key: "SyncJob/42", state: :blocked).update_all(priority: -1)
-```
-
-A transaction that also changes one that has started meanwhile [can deadlock](docs/known-cases.md#concurrency-limits) with the worker.
+The most recently enqueued job sets the limit of its key. Raising it unblocks the jobs that were waiting, and lowering it doesn't interrupt those that already have a slot.
 
 To remove jobs use `destroy`, which leaves those that have a slot alone. If `delete_all` or SQL deletes one of them, those waiting for its slot can wait for about 10 minutes.
 
@@ -201,7 +187,7 @@ SteamQueue.on_failure = ->(error, job) do
 end
 ```
 
-It's called right after the job fails, so it isn't if the worker is killed at that moment. It can be called twice for a job whose worker was given up for dead but was still running it. Error trackers with an Active Job integration already report the errors that jobs raise; check that you don't get them twice.
+It's called right after the job fails, so it isn't if the worker is killed at that moment. Error trackers with an Active Job integration already report the errors that jobs raise; check that you don't get them twice.
 
 ### Interrupted jobs
 
@@ -261,11 +247,12 @@ It applies to the jobs enqueued from then on. Their arguments are still in `stea
 
 ## Long transactions
 
-PostgreSQL can't clean up finished jobs while a transaction that started before is open, such as a report or a `pg_dump`. The queue remembers where to start reading to skip most of them, so it slows down little: with a million jobs waiting and 100 busy keys, about 20 % after 3 minutes.
+PostgreSQL can't clean up finished jobs while a transaction that started before is open, such as a report or a `pg_dump`. The jobs with a concurrency limit get slower meanwhile, if a few keys have most of them: with a million jobs waiting and 100 busy keys, from 6,000 to 1,150 jobs per second after 3 minutes. [Why](docs/adr/0002-dead-rows-of-the-keys.md).
 
 ## Ideas
 
 - Batches, and continuations that keep their progress. Both existed until [a384531](https://github.com/ceritium/steam_queue/commit/a384531), but many of the bugs that the reviews found were in them, so they can wait until the rest is solid. Meanwhile an [`ActiveJob::Continuable`](https://api.rubyonrails.org/classes/ActiveJob/Continuation.html) job is like any other: Active Job resumes it after an error, but a worker that stops doesn't interrupt it, and its progress isn't saved until it's retried.
+- Pausing a key, or changing its limit without enqueueing a job. `SteamQueue.set_limit` did both until [bf340e2](https://github.com/ceritium/steam_queue/commit/bf340e2), but as the app locked the key until its transaction ended, it could hold up other jobs and deadlock with the workers.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
 - A dashboard. The jobs, the history and the runs of the recurring tasks are already in the database.
 - Ractor workers, once Rails supports running applications in ractors.

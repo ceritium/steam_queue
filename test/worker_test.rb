@@ -87,16 +87,16 @@ module WorkerTests
       assert_equal 0, SteamQueue::ProcessRecord.count
     end
 
-    test "a pruned worker registers again, and still finishes its jobs" do
+    test "a pruned worker registers again, but the jobs that it was running fail" do
       SleepJob.perform_later("a", 0.5)
       with_worker(heartbeat_interval: 0.1, **pool) do |worker|
         wait_until { Event.any? }
         pruned = worker.process_id
         SteamQueue::Functions.call("steam_queue_release(?, true, true)::text", pruned)
         wait_until { worker.process_id != pruned }
-        wait_until { Job.none? }
+        wait_until { Event.exists?(name: "a finished") && Job.failed.any? }
       end
-      assert_equal 1, Event.where(name: "a finished").count
+      assert_match(/WorkerDied/, Job.sole.error)
     end
 
     test "claims whose response was lost are released" do

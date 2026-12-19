@@ -77,10 +77,7 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
 
     reversible do |direction|
       direction.up { SteamQueue::Functions.install }
-      direction.down do
-        execute "DROP TRIGGER IF EXISTS steam_queue_reprioritize ON steam_queue_jobs"
-        SteamQueue::Functions.drop(except: nil)
-      end
+      direction.down { SteamQueue::Functions.drop }
     end
   end
 end

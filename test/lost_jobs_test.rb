@@ -223,16 +223,15 @@ class LostJobsTest < SteamQueue::TestCase
     assert_equal 2, Event.count
   end
 
-  test "a worker given up for dead can still finish its job, without giving its slot twice" do
+  test "a worker given up for dead can't finish its job, nor give its slot" do
     3.times { LimitedJob.perform_later("a") }
     Job.admit(10)
     process_id = register
     Job.claim(process_id, [ "*" ], 1)
     ProcessRecord.release(process_id, crashed: true)
+    assert_nil Job.finish(1, process_id)
     assert_equal %w[ ready blocked blocked ], states
-    assert Job.finish(1, process_id)
-    assert_equal %w[ ready blocked ], states
-    assert_equal %w[ crashed succeeded ], SteamQueue::ExecutionRecord.order(:id).pluck(:outcome)
+    assert_equal %w[ crashed ], SteamQueue::ExecutionRecord.order(:id).pluck(:outcome)
   end
 
   test "a retry isn't enqueued if the worker dies before finishing the job" do

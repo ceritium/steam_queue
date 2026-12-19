@@ -123,7 +123,7 @@ module SteamQueue
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
-        update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, interrupted_by: nil, crashes: 0)
+        update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, crashes: 0)
       end
     end
   end

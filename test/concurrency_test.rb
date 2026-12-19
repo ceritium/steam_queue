@@ -13,6 +13,8 @@ class ConcurrencyTest < SteamQueue::TestCase
     Job.admit(100)
   end
 
+  def execute(sql) = Job.with_connection { |connection| connection.execute(sql) }
+
   def claim(count = 100) = Job.claim(@process_id, [ "*" ], count).map(&:first)
 
   test "blocked jobs aren't claimed, and get the slot when one finishes" do
@@ -48,36 +50,15 @@ class ConcurrencyTest < SteamQueue::TestCase
     assert_equal %w[ ready blocked ], states
   end
 
-  test "set_limit overrides the jobs' limit right away" do
-    enqueue 1, 1, 1
-    SteamQueue.set_limit(KEY, 2)
-    assert_equal %w[ ready ready blocked ], states
-
-    SteamQueue.set_limit(KEY, 0)
-    claim.each { |id| Job.finish(id, @process_id) }
-    assert_equal %w[ blocked ], states
-
-    SteamQueue.set_limit(KEY, nil)
-    assert_equal %w[ ready ], states
-  end
-
-  test "set_limit applies to a key that has no jobs yet" do
-    SteamQueue.set_limit(KEY, 0)
-    Job.sweep_keys
-    enqueue 1
-    assert_equal %w[ blocked ], states
-  end
-
   test "idle keys are deleted, unless they're in use" do
+    count = -> { execute("SELECT count(*) FROM steam_queue_keys").getvalue(0, 0) }
     enqueue 0
     Job.sweep_keys
-    SteamQueue.set_limit(KEY, 1)
-    assert_equal %w[ ready ], states
+    assert_equal 1, count.call
 
-    SteamQueue.set_limit(KEY, nil)
     Job.delete_all
     Job.sweep_keys
-    assert_equal 0, ActiveRecord::Base.with_connection { |c| c.select_value("SELECT count(*) FROM steam_queue_keys") }
+    assert_equal 0, count.call
   end
 
   test "keys are swept a few at a time" do
@@ -108,7 +89,6 @@ class ConcurrencyTest < SteamQueue::TestCase
 
   test "a blocked job with more priority gets the next slot" do
     enqueue 1, 1, 1
-    SteamQueue.set_limit(KEY, 1)
     5.times { Job.finish(claim.first, @process_id) && enqueue(1) }
     LimitedJob.set(priority: -1).perform_later("a")
     Job.admit(100)
@@ -145,7 +125,7 @@ class ConcurrencyTest < SteamQueue::TestCase
 
   # Finishes the running job, counting the slots, while the block changes another in a transaction
   def finish_during
-    ActiveRecord::Base.with_connection { |c| c.execute("UPDATE steam_queue_keys SET recount = true") }
+    execute "UPDATE steam_queue_keys SET recount = true"
     running = claim.sole
     Job.transaction do
       yield
@@ -177,16 +157,16 @@ class ConcurrencyTest < SteamQueue::TestCase
   end
 
   test "a key locked for long doesn't stop the jobs of the others, nor the scheduled ones" do
-    SteamQueue.set_limit(KEY, 1)
+    enqueue 1
     RecordJob.set(wait: 0.01).perform_later("scheduled")
     %w[ a a b ].each { |key| LimitedJob.perform_later(key) }
     Job.transaction do
-      SteamQueue.set_limit(KEY, 2)
+      execute "SELECT FROM steam_queue_keys WHERE key = '#{KEY}' FOR UPDATE"
       Thread.new { Job.admit(2) while Job.uncached { Job.where(state: %w[ scheduled arriving ]).count } > 2 }.join(5)
-      assert_equal %w[ ready arriving arriving ready ], Job.uncached { states }
+      assert_equal %w[ ready ready arriving arriving ready ], Job.uncached { states }
     end
     Job.admit(10)
-    assert_equal %w[ ready ] * 4, states
+    assert_equal %w[ ready ready blocked blocked ready ], states
   end
 
   test "claims a job that got a slot even if it's before the last one claimed" do
@@ -213,25 +193,14 @@ class ConcurrencyTest < SteamQueue::TestCase
     SolidQueueJob.concurrency_key = nil
   end
 
-  test "a transaction that creates a key only makes the jobs of that key wait" do
-    %w[ a b c ].each { |key| LimitedJob.perform_later(key) }
+  test "a key that someone else is creating doesn't hold up admitting" do
+    %w[ a b ].each { |key| LimitedJob.perform_later(key) }
     Job.transaction do
-      SteamQueue.set_limit(LimitedJob.concurrency_key_for("b"), 1)
-      Thread.new { Job.admit(10) }.join
-      assert_equal %w[ ready arriving ready ], Thread.new { states }.value
+      execute "INSERT INTO steam_queue_keys (key) VALUES ('LimitedJob/b')"
+      assert Thread.new { Job.admit(10) }.join(5)
+      assert_equal %w[ arriving arriving ], states
     end
     Job.admit(10)
-    assert_equal %w[ ready ready ready ], states
-  end
-
-  test "keys being created by others don't stop admitting for long" do
-    12.times { |key| LimitedJob.perform_later(key) }
-    Job.transaction do
-      12.times { |key| SteamQueue.set_limit(LimitedJob.concurrency_key_for(key), 1) }
-      LimitedJob.perform_later("free")
-      start = Time.now
-      Thread.new { RecordJob.set(wait_until: 1.second.ago).perform_later("a"); Job.admit(10) }.join
-      assert_operator Time.now - start, :<, 2
-    end
+    assert_equal %w[ ready ready ], states
   end
 end

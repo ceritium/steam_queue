@@ -23,7 +23,8 @@ def fill
   when "steam_queue"
     copy "steam_queue_jobs", KEYS ? { "key" => "'key-' || i % #{KEYS}", "key_limit" => "1", "state" => "2" } : {}
     connection.execute("DELETE FROM steam_queue_jobs WHERE id = 1")
-    KEYS&.times { |i| SteamQueue.set_limit("key-#{i}", 1) }
+    KEYS&.times { |i| connection.execute("INSERT INTO steam_queue_keys (key, job_limit, recount) VALUES ('key-#{i}', 1, true)") }
+    SteamQueue::ProcessRecord.reap(60)
   when "solid_queue"
     copy "solid_queue_jobs"
     copy "solid_queue_ready_executions", { "job_id" => "j.id" }, from: "solid_queue_jobs j WHERE j.id > 1"
