@@ -50,3 +50,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **The worker only warns if `ActiveJob::Base` enqueues after the commit**, not if a job or `ApplicationJob` does, as setting it there is a choice (see Transactions in the README). Neither Solid Queue nor GoodJob warns.
 - **A job run with `perform_now` inside another one that fails and has a `retry_on` is enqueued**, and the outer job goes on as if it had finished. That's how Active Job works with any adapter.
 - **A retry goes back to the queue and priority that the job was enqueued with**, even if they were changed later in its row, as in Solid Queue and GoodJob: Active Job keeps both in the job's data. If no worker serves that queue, the job waits there and keeps the slot of its concurrency key. So after moving the jobs of a queue, keep a worker on it until they're done. `retry!` does keep the changes.
+
+## Upgrading
+
+- **`steam_queue:update` copies again the migrations that it doesn't find in `db/migrate`**, e.g. if the app squashed them or keeps them in another folder, as GoodJob's does. Delete the copies before migrating. If the first one is among them, `db:migrate` fails on it, as its tables exist, and nothing changes.

@@ -256,6 +256,7 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
 - A dashboard. The jobs, the history and the runs of the recurring tasks are already in the database.
 - Telling when a job has been running for too long, so that one that hangs and holds its key is noticed. Meanwhile `SteamQueue::Job.running.where(started_at: ...1.hour.ago)` finds them.
+- `steam_queue:update` copying only the migrations above the version of the tables, kept in the comment of `steam_queue_jobs`, and at `db/migrate` only when there are no tables yet.
 - Ractor workers, once Rails supports running applications in ractors.
 
 ## Upgrading
