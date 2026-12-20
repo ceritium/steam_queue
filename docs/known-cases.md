@@ -47,5 +47,6 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 
 ## Active Job
 
+- **The worker only warns if `ActiveJob::Base` enqueues after the commit**, not if a job or `ApplicationJob` does, as setting it there is a choice (see Transactions in the README). Neither Solid Queue nor GoodJob warns.
 - **A job run with `perform_now` inside another one that fails and has a `retry_on` is enqueued**, and the outer job goes on as if it had finished. That's how Active Job works with any adapter.
 - **A retry goes back to the queue and priority that the job was enqueued with**, even if they were changed later in its row, as in Solid Queue and GoodJob: Active Job keeps both in the job's data. If no worker serves that queue, the job waits there and keeps the slot of its concurrency key. So after moving the jobs of a queue, keep a worker on it until they're done. `retry!` does keep the changes.

@@ -30,7 +30,7 @@ bin/rails db:migrate
 bundle exec steam_queue --threads 5
 ```
 
-The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` (see [Transactions](#transactions)). `table_name_prefix` and `table_name_suffix` aren't supported.
+The generator sets `config.active_job.queue_adapter = :steam_queue` in production, and `enqueue_after_transaction_commit = false` in `config/initializers/steam_queue.rb` (see [Transactions](#transactions)). `table_name_prefix` and `table_name_suffix` aren't supported.
 
 Each worker needs `threads + 1` database connections, and Rails gives 5 by default: set `max_connections` in `config/database.yml`. Fibers (`--fibers 100`) need `config.active_support.isolation_level = :fiber`, and share the connection pool between them.
 
@@ -109,9 +109,9 @@ Whatever runs the workers must wait longer before it kills them: 10 s more than 
 
 The queue is in the database of `ActiveRecord::Base`, in its default shard. From another database, shard or replica jobs are enqueued there too, but not in the transactions of the others.
 
-With `config.active_job.enqueue_after_transaction_commit = false`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of the job that a worker is running is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back. If it waits for the commit of that transaction, as below, the job fails.
+With `enqueue_after_transaction_commit = false` on `ActiveJob::Base`, jobs are enqueued inside the current transaction and committed with your data. An error while enqueueing raises. The retry of the job that a worker is running is different: it's enqueued when the job ends, once, even if `retry_job` was called in a transaction that was rolled back. If it waits for the commit of that transaction, as below, the job fails.
 
-Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database.
+Rails 8.2 changes the default to `true`, which enqueues after the commit: if the process dies in between, the job is lost. It only makes sense for jobs that depend on a transaction in another database. Rails ignores `config.active_job.enqueue_after_transaction_commit`: set it on the class.
 
 ## Concurrency limits
 

@@ -166,6 +166,7 @@ class GeneratorsTest < Rails::Generators::TestCase
     silence_stream { SteamQueue::Generators::InstallGenerator.start([], destination_root:) }
     assert_migration "db/migrate/create_steam_queue_tables.rb", /comment: "SteamQueue 1"/
     assert_file "config/environments/production.rb", /\A((?!solid_queue).)*queue_adapter = :steam_queue((?!solid_queue).)*\z/m
+    assert_file "config/initializers/steam_queue.rb", /on_load\(:active_job\) \{ self.enqueue_after_transaction_commit = false \}/
   end
 
   test "updating copies only the migrations that are missing" do

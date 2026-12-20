@@ -92,7 +92,7 @@ module SteamQueue
 
         if ActiveJob::Base.try(:enqueue_after_transaction_commit)
           SteamQueue.warn "Jobs aren't committed with the transaction that enqueues them, and are lost if the process dies in " \
-            "between. Set config.active_job.enqueue_after_transaction_commit = false"
+            "between. Set ActiveJob::Base.enqueue_after_transaction_commit = false in an initializer"
         end
 
         isolation = Functions.call("current_setting('default_transaction_isolation')")
