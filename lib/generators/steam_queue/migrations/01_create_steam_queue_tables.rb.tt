@@ -11,7 +11,6 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.bigint :process_id
       # How and in which process it was cut off, until it's handled
       t.integer :interruption, limit: 2
-      t.bigint :interrupted_by
       t.integer :crashes, null: false, default: 0
       t.timestamptz :run_at
       t.timestamptz :started_at
@@ -53,12 +52,10 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
     create_table :steam_queue_keys, id: false do |t|
       t.string :key, null: false, limit: 512, primary_key: true
       t.integer :job_limit
-      t.integer :limit_override
       t.bigint :limit_job_id, null: false, default: 0
       t.boolean :recount, null: false, default: false
-      t.bigint :slots_from, null: false, default: 0
-      t.integer :blocked_from_priority, null: false, default: -2**31
-      t.bigint :blocked_from_id, null: false, default: 0
+
+      t.index :key, where: "recount", name: "index_steam_queue_keys_recount"
     end
 
     create_table :steam_queue_processes do |t|
@@ -67,12 +64,23 @@ class CreateSteamQueueTables < ActiveRecord::Migration[<%= ActiveRecord::Migrati
       t.integer :pid, null: false
       t.timestamptz :started_at, null: false, default: -> { "clock_timestamp()" }
       t.timestamptz :last_heartbeat_at, null: false, default: -> { "clock_timestamp()" }
+      t.float :alive_threshold
     end
 
     create_table :steam_queue_recurring, id: false do |t|
       t.string :key, null: false, primary_key: true
       t.string :schedule, null: false
       t.timestamptz :next_run_at, null: false
+      t.timestamptz :removed_at
+    end
+
+    create_table :steam_queue_recurring_runs do |t|
+      t.string :key, null: false
+      t.timestamptz :run_at, null: false
+      t.string :active_job_id, null: false
+      t.timestamptz :created_at, null: false, default: -> { "now()" }
+
+      t.index [ :key, :id ]
     end
 
     reversible do |direction|

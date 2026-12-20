@@ -4,7 +4,7 @@ module SteamQueue
   module Functions
     class Outdated < StandardError; end
 
-    VERSION = 7
+    VERSION = 1
     SQL = File.read(File.expand_path("functions.sql", __dir__))
 
     class << self
@@ -36,13 +36,12 @@ module SteamQueue
       end
 
       # CREATE OR REPLACE can't change what a function returns, and leaves the old one if its arguments change.
-      # CASCADE is for the trigger of the versions before 7.
       def drop
         names = Record.with_connection { |c| c.select_values(<<~SQL) }
           SELECT oid::regprocedure::text FROM pg_proc WHERE proname LIKE 'steam\\_queue\\_%'
             AND pronamespace = (SELECT relnamespace FROM pg_class WHERE oid = to_regclass('steam_queue_jobs'))
         SQL
-        execute "DROP FUNCTION #{names.join(", ")} CASCADE" if names.any?
+        execute "DROP FUNCTION #{names.join(", ")}" if names.any?
       end
 
       def call(function, *binds)
