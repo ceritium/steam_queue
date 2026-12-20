@@ -255,6 +255,7 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 - Pausing a key, or changing its limit without enqueueing a job. `SteamQueue.set_limit` did both until [bf340e2](https://github.com/ceritium/steam_queue/commit/bf340e2), but as the app locked the key until its transaction ended, it could hold up other jobs and deadlock with the workers.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
 - A dashboard. The jobs, the history and the runs of the recurring tasks are already in the database.
+- Telling when a job has been running for too long, so that one that hangs and holds its key is noticed. Meanwhile `SteamQueue::Job.running.where(started_at: ...1.hour.ago)` finds them.
 - Ractor workers, once Rails supports running applications in ractors.
 
 ## Upgrading
