@@ -80,10 +80,6 @@ module SteamQueue
 
     private
       def warn_about_settings
-        unless ActiveJob::Base.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter)
-          SteamQueue.warn "Active Job is enqueueing in #{ActiveJob::Base.queue_adapter_name}. Set config.active_job.queue_adapter = :steam_queue"
-        end
-
         connections = Record.connection_pool.max_connections
         if @pool.is_a?(ThreadPool) && connections && connections <= @pool.size
           SteamQueue.warn "#{@pool.size} threads need #{@pool.size + 1} database connections, and the pool has #{connections}. " \
