@@ -79,9 +79,9 @@ BEGIN
     END;
   END LOOP;
 
-  -- If a key already had blocked jobs, it has no free slots
+  -- If a key already had blocked jobs, it has no free slots. With NOT EXISTS, the planner can read those of every key.
   SELECT array_agg(key) INTO ks FROM steam_queue_keys k
-    WHERE key = ANY(ks) AND (recount OR NOT EXISTS (SELECT FROM steam_queue_jobs b WHERE b.key = k.key AND b.state = 2));
+    WHERE key = ANY(ks) AND (recount OR (SELECT id FROM steam_queue_jobs b WHERE b.key = k.key AND b.state = 2 LIMIT 1) IS NULL);
   UPDATE steam_queue_jobs SET state = 2 WHERE id = ANY(ids);
   PERFORM steam_queue_fill(key, true) FROM unnest(ks) key;
   RETURN greatest(due, cardinality(ids));

@@ -5,10 +5,10 @@ require "test_helper"
 class BacklogTest < SteamQueue::TestCase
   SIZE = 20_000
 
-  def insert(state, extra = {})
+  def insert(state, analyze: true, **extra)
     columns = { queue: "'default'", state: Job.states.fetch(state.to_s), payload: "'{}'", active_job_id: "i" }.merge(extra)
     execute "INSERT INTO steam_queue_jobs (#{columns.keys.join(", ")}) SELECT #{columns.values.join(", ")} FROM generate_series(1, #{SIZE}) i"
-    execute "VACUUM ANALYZE steam_queue_jobs"
+    execute "VACUUM ANALYZE steam_queue_jobs" if analyze
   end
 
   def execute(sql) = Job.with_connection { |connection| connection.execute(sql) }
@@ -71,6 +71,16 @@ class BacklogTest < SteamQueue::TestCase
   test "admitting scheduled jobs" do
     insert :scheduled, run_at: "now()"
     assert_reads_few_rows { assert_equal 50, Job.admit(50) }
+  end
+
+  test "admitting a job with a key, when PostgreSQL doesn't know yet that many are blocked" do
+    RecordJob.perform_later("a")
+    Job.admit(1)
+    execute "VACUUM ANALYZE steam_queue_jobs"
+    insert :blocked, key: "'k' || i % 100", key_limit: 1, analyze: false
+    LimitedJob.perform_later("a")
+    assert_reads_few_rows { assert_equal 1, Job.admit(50) }
+    assert_equal 2, Job.ready.count
   end
 
   test "granting slots" do
