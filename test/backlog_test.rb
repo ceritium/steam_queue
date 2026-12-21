@@ -82,6 +82,16 @@ class BacklogTest < SteamQueue::TestCase
     end
   end
 
+  test "asking whether there are jobs, with a plan made when sorting them looked cheap" do
+    insert :failed, analyze: false, priority: "random() * 1000"
+    execute "ANALYZE steam_queue_jobs"
+    Job.with_connection do
+      assert_equal false, Job.pending?
+      insert :ready, analyze: false, priority: "random() * 1000"
+      assert_reads_few_rows(50) { assert Job.pending? }
+    end
+  end
+
   test "admitting scheduled jobs" do
     insert :scheduled, run_at: "now()"
     assert_reads_few_rows { assert_equal 50, Job.admit(50) }

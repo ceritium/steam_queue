@@ -90,8 +90,9 @@ END $$;
 -- The queues with jobs ready, jumping from each one to the next in the index
 -- Whether there's anything to admit or to claim. Idle workers ask it all the time, as trying both costs several times more.
 CREATE OR REPLACE FUNCTION steam_queue_pending() RETURNS boolean LANGUAGE plpgsql STABLE
-  SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+  SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off SET enable_sort = off AS $$
 BEGIN
+  -- A plan that sorts would read all the jobs, and it's as good as any if it's made when there are none
   RETURN (SELECT id FROM steam_queue_jobs WHERE state = 1 ORDER BY priority, id LIMIT 1) IS NOT NULL
     OR (SELECT id FROM steam_queue_jobs WHERE state = 0 ORDER BY id LIMIT 1) IS NOT NULL
     OR (SELECT id FROM steam_queue_jobs WHERE state = 5 AND run_at <= now() ORDER BY run_at LIMIT 1) IS NOT NULL;
