@@ -38,7 +38,7 @@ module SteamQueue
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = @next_admission = @next_full_claim = @next_look = 0
+      @next_recurring = @next_admission = @next_full_claim = @next_look = @next_check = 0
       # Not all the workers of a deploy at once
       @next_sweep = now + rand * SWEEP_INTERVAL
 
@@ -147,18 +147,26 @@ module SteamQueue
       # If something fails the rest goes on: what can't be admitted must not stop what can be claimed
       def tick
         @failed = false
-        # Not when it's only here for what it was too soon for, or admitting and claiming would put each other off over and over
-        @admission_pending = @full_claim_pending = true if now >= @next_look
-        @next_look = 0
         attempt { maintain } if now >= @next_heartbeat
         attempt { enqueue_recurring } if now >= @next_recurring
-        admitted = attempt { admit }
-        attempt { claim }
+        attempt { look } if @woken || now >= @next_look
+        admitted = attempt { admit } if @admission_pending
+        attempt { claim } if @full_claim_pending
         attempt { sweep_keys } if now >= @next_sweep
 
-        if @failed then wait(1)
+        if @failed
+          wait(1)
+          @woken = true
         elsif admitted != BATCH_SIZE then idle
         end
+      end
+
+      # Something that wakes it up usually leaves jobs. If not, it asks first, unless asking is slow.
+      def look
+        pending = @woken || now < @next_check || backing_off(->(time) { @next_check = time }) { Job.pending? }
+        @admission_pending = @full_claim_pending = true if pending
+        @next_look = now + @polling_interval
+        @woken = false
       end
 
       def attempt(&)
@@ -181,10 +189,11 @@ module SteamQueue
       end
 
       def idle
-        @next_look = [ now + @polling_interval, @next_sweep, @next_heartbeat, (@next_recurring if @recurring.any?) ].compact.min
-        pending = [ (@next_admission if @admission_pending), (@next_full_claim if @full_claim_pending && @partial_claim) ].compact
-        woken = wait(([ @next_look, *pending ].min - now).clamp(0, nil))
-        @next_look = 0 if woken
+        times = [ @next_look, @next_sweep, @next_heartbeat ]
+        times << @next_recurring if @recurring.any?
+        times << @next_admission if @admission_pending
+        times << @next_full_claim if @full_claim_pending && @partial_claim
+        @woken = wait((times.min - now).clamp(0, nil))
       end
 
       # Returns nil if it's too soon
@@ -193,7 +202,7 @@ module SteamQueue
 
         admitted = backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
         @next_admission = [ @next_admission, now + ADMISSION_RETRY_INTERVAL ].max unless admitted
-        @admission_pending = !admitted
+        @admission_pending = !admitted || admitted == BATCH_SIZE
         # They can be before the last job it claimed
         @full_claim_pending = true if admitted&.positive?
         admitted
@@ -305,7 +314,7 @@ module SteamQueue
       end
 
       def reap
-        nil while ProcessRecord.reap(@alive_threshold)
+        @wake << true while ProcessRecord.reap(@alive_threshold)
       end
 
       # A few keys each time, so that it doesn't hold up the jobs. See docs/adr/0001-sweeping-keys.md.
@@ -320,12 +329,13 @@ module SteamQueue
         heartbeat = ProcessRecord.where(id: @process_id).pick(Arel.sql("last_heartbeat_at::text"))
         running_ids = @running.keys.filter_map { |process_id, id| id if process_id == @process_id }
         lost = Job.running.where(process_id: @process_id).where.not(id: running_ids).where("started_at < ?::timestamptz", heartbeat)
-        Job.where(id: lost.lock("FOR UPDATE SKIP LOCKED").select(:id)).update_all(state: :ready, process_id: nil)
+        released = Job.where(id: lost.lock("FOR UPDATE SKIP LOCKED").select(:id)).update_all(state: :ready, process_id: nil)
+        @wake << true if released.positive?
       end
 
       def enqueue_recurring
         @next_recurring = now + RECURRING_INTERVAL
-        @recurring.enqueue_due
+        @wake << true if @recurring.enqueue_due.present?
       end
 
       def register

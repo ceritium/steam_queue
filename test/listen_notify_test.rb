@@ -80,6 +80,26 @@ class ListenNotifyTest < SteamQueue::TestCase
     end
   end
 
+  class DirectRecord < ActiveRecord::Base
+    self.abstract_class = true
+  end
+
+  test "can listen on another connection, for when the others go through a pooler" do
+    DirectRecord.establish_connection(ActiveRecord::Base.connection_db_config.configuration_hash.merge(variables: { application_name: "direct" }))
+    SteamQueue.listen_with = "ListenNotifyTest::DirectRecord"
+    with_worker(threads: 2, polling_interval: 30) do
+      wait_until { listener_pids.any? }
+      names = ActiveRecord::Base.with_connection { |c| c.select_values("SELECT application_name FROM pg_stat_activity WHERE pid IN (#{listener_pids.join(", ")})") }
+      assert_equal [ "direct" ], names
+      sleep 0.2
+      RecordJob.perform_later("a")
+      assert_runs_soon "a"
+    end
+  ensure
+    SteamQueue.listen_with = nil
+    DirectRecord.remove_connection
+  end
+
   { threads: 2, fibers: 2 }.each do |pool, size|
     test "wakes up the worker, also after losing the connection, with #{pool}" do
       with_worker(pool => size, queues: "default", polling_interval: 30) do

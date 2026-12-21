@@ -190,6 +190,59 @@ class CrashTest < SteamQueue::TestCase
     end
   end
 
+  # What the worker does to look for jobs while the block runs
+  def looks(**options)
+    looks = Concurrent::Array.new
+    counting = ->(name) { Job.method(name).then { |original| ->(*args, **extra) { looks << name; original.call(*args, **extra) } } }
+    stub(Job, :pending?, counting.(:pending?)) do
+      stub(Job, :admit, counting.(:admit)) do
+        stub(Job, :claim, counting.(:claim)) do
+          with_worker(**options) do
+            wait_until { looks.any? }
+            sleep 0.2
+            looks.clear
+            yield
+          end
+        end
+      end
+    end
+    looks.tally
+  end
+
+  test "an idle worker only asks whether there are jobs" do
+    RecordJob.set(wait: 1.hour).perform_later("later")
+    LimitedJob.perform_later("a")
+    Job.admit(10)
+    LimitedJob.perform_later("a")
+    Job.admit(10)
+    Job.ready.update_all(state: :failed)
+    assert_equal %w[ scheduled failed blocked ], states
+    looks = looks(polling_interval: 0.05) { sleep 1 }
+    assert_equal [ :pending? ], looks.keys
+    assert_includes 10..21, looks[:pending?]
+  end
+
+  test "heartbeats and recurring tasks that aren't due don't make it look for jobs" do
+    recurring = { "task" => { "class" => "RecordJob", "args" => "a", "schedule" => "every year" } }
+    assert_empty looks(polling_interval: 30, heartbeat_interval: 0.1, recurring:) { sleep 2.5 }
+  end
+
+  test "runs what the recurring tasks and the maintenance leave ready without waiting for the next poll" do
+    recurring = { "task" => { "class" => "RecordJob", "args" => "recurring", "schedule" => "every year" } }
+    with_worker(polling_interval: 30, heartbeat_interval: 0.3, alive_threshold: 1, recurring:) do
+      wait_until { SteamQueue::Recurring::Record.exists? }
+      sleep 0.2
+      SteamQueue::Recurring::Record.update_all("next_run_at = now() - interval '1 second'")
+      wait_until(3) { Event.exists?(name: "recurring") }
+
+      process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
+      RepeatableJob.perform_later("reaped")
+      Job.claim(process_id, [ "*" ], 1)
+      SteamQueue::ProcessRecord.where(id: process_id).update_all("last_heartbeat_at = now() - interval '1 minute'")
+      wait_until(3) { Event.exists?(name: "reaped") }
+    end
+  end
+
   test "rejects intervals that aren't numbers" do
     { polling_interval: nil, shutdown_timeout: "60", heartbeat_interval: -1 }.each do |name, value|
       assert_raises(ArgumentError, name.to_s) { SteamQueue::Worker.new(name => value) }

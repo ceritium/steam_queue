@@ -6,7 +6,7 @@ require "generators/steam_queue/update/update_generator"
 
 class UpgradeTest < SteamQueue::TestCase
   Functions = SteamQueue::Functions
-  DIGESTS = { 1 => "a1911bcb290adbc6" }
+  DIGESTS = { 1 => "eaba9bdfd8b504c5" }
   CURRENT = Functions::VERSION
   NEXT = CURRENT + 1
 

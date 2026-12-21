@@ -37,6 +37,9 @@ module SteamQueue
     # Whether enqueueing notifies idle workers, instead of having them wait for their next poll
     attr_accessor :listen_notify
 
+    # The name of the Active Record class whose connection workers listen on. Through a pooler notifications don't arrive.
+    attr_accessor :listen_with
+
     # How long the record of each execution is kept, in SteamQueue::ExecutionRecord. Nil doesn't record them.
     attr_accessor :keep_executions_for
 

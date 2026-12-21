@@ -26,6 +26,11 @@ module SteamQueue
         active_job.run_callbacks(:enqueue) { enqueue_all([ active_job ]) }
       end
 
+      # Whether there's anything to admit or to claim
+      def pending?
+        Functions.call("steam_queue_pending()")
+      end
+
       # Nil if another worker was doing it, which may not see the last jobs
       def admit(batch_size)
         Functions.call("steam_queue_admit(?)", batch_size)

@@ -88,6 +88,15 @@ BEGIN
 END $$;
 
 -- The queues with jobs ready, jumping from each one to the next in the index
+-- Whether there's anything to admit or to claim. Idle workers ask it all the time, as trying both costs several times more.
+CREATE OR REPLACE FUNCTION steam_queue_pending() RETURNS boolean LANGUAGE plpgsql STABLE
+  SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+BEGIN
+  RETURN (SELECT id FROM steam_queue_jobs WHERE state = 1 ORDER BY priority, id LIMIT 1) IS NOT NULL
+    OR (SELECT id FROM steam_queue_jobs WHERE state = 0 ORDER BY id LIMIT 1) IS NOT NULL
+    OR (SELECT id FROM steam_queue_jobs WHERE state = 5 AND run_at <= now() ORDER BY run_at LIMIT 1) IS NOT NULL;
+END $$;
+
 CREATE OR REPLACE FUNCTION steam_queue_names() RETURNS SETOF text LANGUAGE plpgsql STABLE
   SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
 DECLARE q text := '';

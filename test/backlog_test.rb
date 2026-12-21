@@ -68,6 +68,20 @@ class BacklogTest < SteamQueue::TestCase
     assert Job.exists?(priority: 5)
   end
 
+  test "asking whether there are jobs, with a plan made when there were none" do
+    execute "VACUUM ANALYZE steam_queue_jobs"
+    Job.with_connection do
+      6.times { assert_equal false, Job.pending? }
+      { failed: false, blocked: false, running: false, scheduled: true, arriving: true, ready: true }.each do |state, pending|
+        execute "TRUNCATE steam_queue_jobs"
+        assert_equal false, Job.pending?
+        insert :failed, analyze: false
+        insert state, analyze: false, run_at: "now()" if state != :failed
+        assert_reads_few_rows(50) { assert_equal pending, Job.pending?, state }
+      end
+    end
+  end
+
   test "admitting scheduled jobs" do
     insert :scheduled, run_at: "now()"
     assert_reads_few_rows { assert_equal 50, Job.admit(50) }
