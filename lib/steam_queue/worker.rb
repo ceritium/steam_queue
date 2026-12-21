@@ -38,7 +38,7 @@ module SteamQueue
       @heartbeat_interval = heartbeat_interval
       @alive_threshold = alive_threshold
       @recurring = recurring.is_a?(Recurring) ? recurring : Recurring.new(recurring)
-      @next_recurring = @next_admission = @next_full_claim = 0
+      @next_recurring = @next_admission = @next_full_claim = @next_look = 0
       # Not all the workers of a deploy at once
       @next_sweep = now + rand * SWEEP_INTERVAL
 
@@ -147,6 +147,9 @@ module SteamQueue
       # If something fails the rest goes on: what can't be admitted must not stop what can be claimed
       def tick
         @failed = false
+        # Not when it's only here for what it was too soon for, or admitting and claiming would put each other off over and over
+        @admission_pending = @full_claim_pending = true if now >= @next_look
+        @next_look = 0
         attempt { maintain } if now >= @next_heartbeat
         attempt { enqueue_recurring } if now >= @next_recurring
         admitted = attempt { admit }
@@ -154,7 +157,7 @@ module SteamQueue
         attempt { sweep_keys } if now >= @next_sweep
 
         if @failed then wait(1)
-        elsif admitted != BATCH_SIZE then wait(idle_time(admitted))
+        elsif admitted != BATCH_SIZE then idle
         end
       end
 
@@ -177,14 +180,11 @@ module SteamQueue
         end
       end
 
-      def idle_time(admitted)
-        times = [ @polling_interval ]
-        times << (@next_admission - now).clamp(0, nil) unless admitted
-        times << (@next_sweep - now).clamp(0, nil)
-        times << (@next_heartbeat - now).clamp(0, nil)
-        times << (@next_recurring - now).clamp(0, nil) if @recurring.any?
-        times << (@next_full_claim - now).clamp(0, nil) if @partial_claim
-        times.min
+      def idle
+        @next_look = [ now + @polling_interval, @next_sweep, @next_heartbeat, (@next_recurring if @recurring.any?) ].compact.min
+        pending = [ (@next_admission if @admission_pending), (@next_full_claim if @full_claim_pending && @partial_claim) ].compact
+        woken = wait(([ @next_look, *pending ].min - now).clamp(0, nil))
+        @next_look = 0 if woken
       end
 
       # Returns nil if it's too soon
@@ -193,6 +193,9 @@ module SteamQueue
 
         admitted = backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
         @next_admission = [ @next_admission, now + ADMISSION_RETRY_INTERVAL ].max unless admitted
+        @admission_pending = !admitted
+        # They can be before the last job it claimed
+        @full_claim_pending = true if admitted&.positive?
         admitted
       end
 
@@ -210,6 +213,7 @@ module SteamQueue
             @groups = @queues.groups(@last_claimed.keys - [ "*" ])
             Job.claim(@process_id, @groups, capacity)
           end
+          @full_claim_pending = false
           @last_claimed.clear if jobs.any?
         elsif @last_claimed.any?
           jobs = SteamQueue.silence { Job.claim(@process_id, @groups, capacity, after: @last_claimed, granted: @granted_ids) }
@@ -363,9 +367,11 @@ module SteamQueue
         true
       end
 
+      # Whether something woke it up. What comes just after the timeout is left for the next time.
       def wait(timeout)
-        @wake.pop(timeout: timeout)
-        @wake.clear
+        woken = @wake.pop(timeout: timeout)
+        @wake.clear if woken
+        woken
       end
 
       # Gives the time to do it again to the first argument, even if it fails

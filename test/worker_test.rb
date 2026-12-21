@@ -156,6 +156,40 @@ class FiberWorkerTest < SteamQueue::TestCase
 end
 
 class CrashTest < SteamQueue::TestCase
+  test "looks for jobs soon after a wake-up that came too early, but only once" do
+    looks = Concurrent::Array.new
+    looking = ->(name, seconds) do
+      original = Job.method(name)
+      ->(*args, **options) do
+        looks << (options.any? ? :new_ones : name)
+        sleep seconds
+        original.call(*args, **options)
+      end
+    end
+    # So that it's never time for both at once
+    stub(Job, :admit, looking.(:admit, 0.004)) do
+      stub(Job, :claim, looking.(:claim, 0.007)) do
+        with_worker(polling_interval: 30, heartbeat_interval: 30) do |worker|
+          worker.instance_variable_set(:@next_sweep, Float::INFINITY)
+          drained = -> { size = looks.size; sleep 0.3; size == looks.size }
+          wait_until(&drained)
+          RecordJob.perform_later("a")
+          worker.instance_variable_get(:@wake) << true
+          wait_until { Event.any? }
+          wait_until(&drained)
+
+          looks.clear
+          2.times do
+            worker.instance_variable_get(:@wake) << true
+            sleep 0.02
+          end
+          sleep 1
+          assert_equal({ admit: 2, claim: 2 }, looks.tally.except(:new_ones))
+        end
+      end
+    end
+  end
+
   test "rejects intervals that aren't numbers" do
     { polling_interval: nil, shutdown_timeout: "60", heartbeat_interval: -1 }.each do |name, value|
       assert_raises(ArgumentError, name.to_s) { SteamQueue::Worker.new(name => value) }
