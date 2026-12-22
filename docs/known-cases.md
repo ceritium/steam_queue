@@ -14,7 +14,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 ## Concurrency limits
 
 - **A stuck key can wait for the [sweep](adr/0001-sweeping-keys.md), about 10 minutes, if more than 1,000 keys are over their limit at once**, after lowering it. They're marked too, and each heartbeat fills at most 1,000 of the marked keys, usually the same ones. It also takes the app changing the next job of the key just as the one before ends. Choosing them at random would avoid it, but isn't worth a migration.
-- **A job that hangs holds its key until its worker stops or dies**, and the next jobs of the key wait meanwhile, as in GoodJob. There's no maximum running time: cutting a job off with `Thread#raise` or `Timeout` can leave connections and locks half done, and letting the next one in, as Solid Queue's `duration:` does, breaks the limit. Give the job its own timeouts, e.g. for HTTP and `statement_timeout`.
+- **A job that hangs holds its key until its worker stops or dies**, and the next jobs of the key wait meanwhile, as in GoodJob. There's no maximum running time: cutting a job off with `Thread#raise` or `Timeout` can leave connections and locks half done, and letting the next one in, as Solid Queue's `duration:` does, breaks the limit. Give the job its own timeouts, e.g. for HTTP and `statement_timeout`, and [`SteamQueue::Overrun`](../README.md#jobs-that-run-for-too-long) to know about it.
 
 ## Fiber workers
 

@@ -6,6 +6,7 @@ module SteamQueue
     def deserialize(...)
       super
       @steam_queue_execution = SteamQueue::Execution.current
+      steam_queue_execution&.job ||= self
     end
 
     def steam_queue_execution # :nodoc:

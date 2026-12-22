@@ -3,6 +3,7 @@ require "active_record"
 require "active_support/core_ext/integer/time"
 require "steam_queue/version"
 require "steam_queue/concurrency"
+require "steam_queue/overrun"
 require "steam_queue/active_job_extensions"
 require "active_job/queue_adapters/steam_queue_adapter"
 
@@ -80,9 +81,9 @@ module SteamQueue
       ActiveJob::Base.logger&.warn { "[SteamQueue] #{message}" }
     end
 
-    def report(error)
+    def report(error, context: {})
       ActiveJob::Base.logger&.error { "[SteamQueue] #{error.class}: #{error.message}" }
-      ActiveSupport.error_reporter&.report(error, handled: true, source: "steam_queue")
+      ActiveSupport.error_reporter&.report(error, handled: true, source: "steam_queue", context: context)
     rescue => failure
       # Neither a logger nor an error with a broken message can stop a worker
       Kernel.warn "[SteamQueue] #{failure.class} reporting #{error.class}"

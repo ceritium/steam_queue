@@ -7,6 +7,8 @@ module SteamQueue
     # The row of the retry of this job. It's inserted when the job finishes, in the same transaction, so there are never two
     # copies of it. Nor if it's retried twice: the last one counts.
     attr_accessor :retry_row
+    # Once it's deserialized
+    attr_accessor :job
 
     def self.current
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution]
@@ -31,6 +33,7 @@ module SteamQueue
     end
 
     def perform
+      @fiber, @started_at = Fiber.current, now
       ActiveSupport::IsolatedExecutionState[:steam_queue_execution] = self
       ActiveJob::Base.execute(@data.merge("provider_job_id" => id))
       raise error || ActiveJob::EnqueueError.new("The retry of the job was aborted, or rolled back") if @retried && !retry_enqueued?
@@ -40,6 +43,20 @@ module SteamQueue
     end
 
     def outcome = retry_row ? :retried : @outcome
+
+    # Only once, if the job has been running for longer than its class allows. Called from another thread.
+    def overrun
+      return if @overrun || @ended || !job.is_a?(Overrun) || !limit = job.class.overrun_limit
+
+      running_for = now - @started_at
+      return if running_for < limit
+
+      backtrace = @fiber.backtrace
+      # It could be the one of the next job
+      return if @ended
+
+      @overrun = Overrun::StillRunning.new(job, running_for.round(1), @data["steam_queue_limit"]&.first, backtrace)
+    end
 
     # The error of the previous execution, if it was cut off
     def interruption
@@ -54,5 +71,7 @@ module SteamQueue
       def retry_enqueued?
         retry_row || (@retried.successfully_enqueued? && !@retried.queue_adapter.is_a?(ActiveJob::QueueAdapters::SteamQueueAdapter))
       end
+
+      def now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
   end
 end

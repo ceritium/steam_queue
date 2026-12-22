@@ -18,6 +18,11 @@ module SteamQueue
 
     class ThreadKilled < StandardError; end
 
+    # A job that this process is running. It isn't its id, as the same process can run it again if it fails and is retried.
+    class Token
+      attr_accessor :execution
+    end
+
     attr_reader :process_id, :shutdown_timeout
     attr_writer :supervisor_pid
 
@@ -123,11 +128,18 @@ module SteamQueue
             sleep @heartbeat_interval
             # Not if they're failing: the jobs of a worker that can't do anything are for the others
             ProcessRecord.heartbeat_outside_pool(@process_id) if now - @next_heartbeat > @heartbeat_interval / 2.0
+            notify_overruns
           rescue => error
             SteamQueue.report(error)
           end
         end
         @watchdog.name = "steam_queue-watchdog"
+      end
+
+      # In a thread of its own, as a callback can take long, or hang like the job
+      def notify_overruns
+        overruns = @running.values.filter_map { |token| token.execution&.overrun }
+        Thread.new { overruns.each { |overrun| Overrun.notify(overrun) } } if overruns.any?
       end
 
       def listen
@@ -239,15 +251,14 @@ module SteamQueue
       def start(jobs)
         process_id = @process_id
         jobs.each do |id, payload, _priority, interruption|
-          # The same process can run it again if it fails and is retried
-          token = @running[[ process_id, id ]] = Object.new
+          token = @running[[ process_id, id ]] = Token.new
           @pool.post { perform(token, id, process_id, payload, interruption) }
         end
       end
 
       def perform(token, id, process_id, payload, interruption)
         outcome, error = :failed, killed
-        outcome, error, retry_row = execute { Execution.new(id, payload, interruption) }
+        outcome, error, retry_row = execute { token.execution = Execution.new(id, payload, interruption) }
       ensure
         finish(token, id, process_id, outcome, error, retry_row)
         # Not if it couldn't finish, or it would be taken for a lost claim and run again

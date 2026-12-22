@@ -212,6 +212,45 @@ end
 - A dead worker is noticed right away if it has a supervisor, and otherwise after 60 s without a heartbeat (`alive_threshold`).
 - The job keeps its concurrency slot until a worker of its queue handles the error.
 
+### Jobs that run for too long
+
+A job that hangs, e.g. on a request without a timeout, keeps its thread and its concurrency key until its worker stops. To know about it, say how long the jobs can take:
+
+```ruby
+class ApplicationJob < ActiveJob::Base
+  include SteamQueue::Overrun
+
+  overruns_after 10.minutes
+end
+
+class ImportJob < ApplicationJob
+  overruns_after 2.hours  # or nil, for never
+end
+```
+
+A job that is still running after that goes to `Rails.error` as a `SteamQueue::Overrun::StillRunning`, with the backtrace of where it is. To do something else, for all the jobs or for those of a class:
+
+```ruby
+on_overrun do |job, overrun|
+  Sentry.capture_exception(overrun, extra: { job_id: job.job_id, running_for: overrun.running_for, key: overrun.key })
+end
+```
+
+- The job isn't stopped, and it keeps its key: cutting it off could leave things half done, and letting the next one in would break the limit.
+- Workers look in each heartbeat, every 10 s, so it can be told that much later.
+- It's told once per execution. A retry starts from zero.
+- The block runs in another thread, while the job goes on. It doesn't have the job's `Current`, and must not change the job.
+
+The jobs that don't inherit from `ApplicationJob`, like those of `deliver_later` and Active Storage, need it in `ActiveJob::Base`:
+
+```ruby
+# config/initializers/steam_queue.rb
+ActiveSupport.on_load(:active_job) do
+  include SteamQueue::Overrun
+  overruns_after 10.minutes
+end
+```
+
 ## History
 
 Each execution of a job is recorded in `SteamQueue::ExecutionRecord` when it ends, in the same transaction:
@@ -279,7 +318,6 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 - Pausing a key, or changing its limit without enqueueing a job. `SteamQueue.set_limit` did both until [bf340e2](https://github.com/ceritium/steam_queue/commit/bf340e2), but as the app locked the key until its transaction ended, it could hold up other jobs and deadlock with the workers.
 - Dropping an enqueue when a job with the same key is already waiting, like GoodJob's `enqueue_limit`, so that a burst of changes runs once. Meanwhile a `before_enqueue` can look for one: `SteamQueue::Job.where(key: concurrency_limit.key, state: %i[ arriving ready blocked scheduled ]).exists?`.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
-- Telling when a job has been running for too long, so that one that hangs and holds its key is noticed. Meanwhile `SteamQueue::Job.running.where(started_at: ...1.hour.ago)` finds them.
 - `steam_queue:update` copying only the migrations above the version of the tables, kept in the comment of `steam_queue_jobs`, and at `db/migrate` only when there are no tables yet.
 - Ractor workers, once Rails supports running applications in ractors.
 
