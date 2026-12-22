@@ -251,6 +251,24 @@ SteamQueue.record_arguments = false # in all the jobs
 
 It applies to the jobs enqueued from then on. Their arguments are still in `steam_queue_jobs` until they finish, also while they are failed, and errors may mention them.
 
+## Dashboard
+
+[Mission Control](https://github.com/rails/mission_control-jobs) shows the queue, without any configuration of SteamQueue. Add it, and mount it in `config/routes.rb` behind [some authentication](https://github.com/rails/mission_control-jobs#authentication):
+
+```ruby
+gem "mission_control-jobs", ">= 1.3"
+
+mount MissionControl::Jobs::Engine, at: "/jobs"
+```
+
+It shows the jobs, their errors, the workers and the recurring tasks, and it can retry, discard and run jobs.
+
+- Finished jobs are the ones in the [history](#history) that succeeded or were discarded. The attempts that were retried, crashed or interrupted are only in `SteamQueue::ExecutionRecord`.
+- "Run now" on a blocked job runs it apart from its concurrency limit, along with those that have a slot.
+- What a recurring task runs is read from `config/recurring.yml`. With another file they are shown without it, and can't be run from there.
+- Queues can't be paused. Those without pending jobs are shown if they're among the last 1,000 jobs or executions.
+- The arguments that aren't [recorded](#history) aren't shown either, even before the job runs.
+
 ## Long transactions
 
 PostgreSQL can't clean up finished jobs while a transaction that started before is open, such as a report or a `pg_dump`. The jobs with a concurrency limit get slower meanwhile, if a few keys have most of them: with a million jobs waiting and 100 busy keys, from 6,000 to 1,150 jobs per second after 3 minutes. [Why](docs/adr/0002-dead-rows-of-the-keys.md).
@@ -261,7 +279,6 @@ PostgreSQL can't clean up finished jobs while a transaction that started before 
 - Pausing a key, or changing its limit without enqueueing a job. `SteamQueue.set_limit` did both until [bf340e2](https://github.com/ceritium/steam_queue/commit/bf340e2), but as the app locked the key until its transaction ended, it could hold up other jobs and deadlock with the workers.
 - Dropping an enqueue when a job with the same key is already waiting, like GoodJob's `enqueue_limit`, so that a burst of changes runs once. Meanwhile a `before_enqueue` can look for one: `SteamQueue::Job.where(key: concurrency_limit.key, state: %i[ arriving ready blocked scheduled ]).exists?`.
 - Dynamic recurring jobs, created and removed at runtime (e.g. `SteamQueue::Recurring.schedule("report/42", ...)`). The next run is already in the database; the job's class and arguments, now only in the YAML file, would be stored there too.
-- A dashboard, through [Mission Control](https://github.com/rails/mission_control-jobs): it takes any adapter that implements `MissionControl::Jobs::Adapter`, as Solid Queue's does. The jobs, the history, the workers and the runs of the recurring tasks are already in the database; pausing queues and batches would be left out.
 - Telling when a job has been running for too long, so that one that hangs and holds its key is noticed. Meanwhile `SteamQueue::Job.running.where(started_at: ...1.hour.ago)` finds them.
 - `steam_queue:update` copying only the migrations above the version of the tables, kept in the comment of `steam_queue_jobs`, and at `db/migrate` only when there are no tables yet.
 - Ractor workers, once Rails supports running applications in ractors.

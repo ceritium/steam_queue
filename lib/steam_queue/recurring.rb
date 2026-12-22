@@ -70,6 +70,14 @@ module SteamQueue
 
     def any? = @tasks.any?
 
+    def task(key) = @tasks[key]
+
+    # Apart from its schedule. Returns the job, or nil if there's no such task.
+    def enqueue_now(key)
+      task = task(key) or return
+      Record.transaction { perform_later(task, Functions.call("now()")) }
+    end
+
     def self.task?(value) = value.is_a?(Hash) && (value.key?("schedule") || value.key?("class"))
     private_class_method :task?
 
@@ -194,6 +202,7 @@ module SteamQueue
         job = task.job_class.new(*task.arguments, **task.keywords).set(task.options)
         Job.enqueue_now(job)
         Run.record(task.key, run_at, job) if job.successfully_enqueued?
+        job
       end
 
       # From the database's time: on a host whose clock is behind, its own could give the same run again

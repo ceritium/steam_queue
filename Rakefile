@@ -1,6 +1,9 @@
 require "minitest/test_task"
 
-Minitest::TestTask.create { |t| t.test_globs = [ "test/**/*_test.rb" ] }
+Minitest::TestTask.create { |t| t.test_globs = [ "test/*_test.rb" ] }
+# Apart, as it changes ActiveJob::Base
+Minitest::TestTask.create(:test_mission_control) { |t| t.test_globs = [ "test/mission_control/*_test.rb" ] }
+task test: :test_mission_control
 
 task default: :test
 

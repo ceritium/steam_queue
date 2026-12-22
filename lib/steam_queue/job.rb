@@ -11,8 +11,15 @@ module SteamQueue
 
     # Deleting a job that holds a slot would leave the jobs blocked behind it waiting
     before_destroy { throw :abort if lock!.running? || (ready? && key) }
+    # The ones that can be deleted, also with delete_all
+    scope :removable, -> { where.not(state: :running).where("state <> 1 OR key IS NULL") }
 
     class << self
+      # As #retry!, for many
+      def retry_all
+        failed.update_all("state = CASE WHEN key IS NULL THEN 1 ELSE 0 END, error = NULL, interruption = NULL, crashes = 0")
+      end
+
       # Only inserts: taking a lock on the key here would hold it until the caller's transaction ends.
       def enqueue_all(active_jobs)
         return 0 if active_jobs.empty?
@@ -129,6 +136,16 @@ module SteamQueue
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
         update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, crashes: 0)
+      end
+    end
+
+    # Without waiting for its time or, if it's blocked, for a slot: it runs apart from its limit
+    def run_now!
+      with_lock do
+        if scheduled? then update!(state: self.class.send(:initial_state, key))
+        elsif blocked? then update!(state: :ready, key: nil, key_limit: nil)
+        else raise ArgumentError, "Job #{id} is #{state}, not scheduled nor blocked"
+        end
       end
     end
   end

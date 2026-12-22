@@ -28,6 +28,7 @@ module SteamQueue
   autoload :Supervisor, "steam_queue/supervisor"
   autoload :Worker, "steam_queue/worker"
   autoload :CLI, "steam_queue/cli"
+  ActiveSupport.on_load(:before_initialize) { require "steam_queue/mission_control" if defined?(::MissionControl::Jobs) }
 
   # What the code of the app can raise by mistake, e.g. a method that isn't implemented. A worker goes on after any of them.
   ERRORS = [ StandardError, ScriptError, SystemStackError ]

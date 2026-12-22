@@ -1,0 +1,6 @@
+test:
+  report:
+    class: RecordJob
+    args: [ monthly ]
+    queue: reports
+    schedule: every day at 3am
