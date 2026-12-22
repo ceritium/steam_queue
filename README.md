@@ -301,19 +301,19 @@ Create the tables only in the schema that all the tenants share, e.g. `public`, 
 
 Jobs per second, and the median latency of an idle worker:
 
-| | SteamQueue | Solid Queue | GoodJob | GoodJob, `skiplocked` |
-|---|---:|---:|---:|---:|
-| Enqueue one by one | 7,812 | 2,340 | 2,670 | 2,460 |
-| Enqueue one by one, with a concurrency key | 7,474 | 1,636 | 2,654 | 2,563 |
-| Enqueue in batches of 1,000 | 28,501 | 11,420 | 9,435 | 8,860 |
-| Run, 1 process × 5 threads | 4,752 | 1,121 | 572 | 714 |
-| Run, 4 processes × 5 threads | 8,499 | 2,037 | 900 | 1,331 |
-| Run 50 ms jobs, 100 fibers | 1,721 | 1,055 | — | — |
-| Run, limit 1 on each of 100 keys, 4 × 5 | 6,052 | 864 | 597 | 677 |
-| Run, limit 1 on a single key, 4 × 5 | 1,617 | 205 | 189 | 186 |
-| Latency | 48 ms | 54 ms | 9 ms | 8 ms |
+| | SteamQueue | SteamQueue, `LISTEN`/`NOTIFY` | Solid Queue | GoodJob | GoodJob, `skiplocked` |
+|---|---:|---:|---:|---:|---:|
+| Enqueue one by one | 7,812 | 5,902 | 2,340 | 2,670 | 2,460 |
+| Enqueue one by one, with a concurrency key | 7,474 | 5,760 | 1,636 | 2,654 | 2,563 |
+| Enqueue in batches of 1,000 | 28,501 | 28,856 | 11,420 | 9,435 | 8,860 |
+| Run, 1 process × 5 threads | 4,752 | 4,721 | 1,121 | 572 | 714 |
+| Run, 4 processes × 5 threads | 8,499 | 8,306 | 2,037 | 900 | 1,331 |
+| Run 50 ms jobs, 100 fibers | 1,721 | 1,771 | 1,055 | — | — |
+| Run, limit 1 on each of 100 keys, 4 × 5 | 6,052 | 6,268 | 864 | 597 | 677 |
+| Run, limit 1 on a single key, 4 × 5 | 1,617 | 1,474 | 205 | 189 | 186 |
+| Latency | 48 ms | 4 ms | 54 ms | 9 ms | 8 ms |
 
-GoodJob has no fibers, and uses `LISTEN`/`NOTIFY` by default. With [it enabled](#latency) the latency of SteamQueue is about 4 ms, and it enqueues about 5,900 jobs per second one by one.
+GoodJob has no fibers, and uses `LISTEN`/`NOTIFY` by default. In SteamQueue it's [optional](#latency).
 
 Except the 50 ms ones the jobs are empty, so this is what the queue itself costs: with real jobs the difference is much smaller. Median of 3 runs on 2026-12-22, on an Apple M1 laptop that also ran PostgreSQL 17.8, with Ruby 4.0.10, Rails 8.1.4.1, Solid Queue 1.7.2 and GoodJob 4.24.2. All of them keep the history of the jobs.
 
