@@ -119,7 +119,8 @@ END $$;
 -- the other one, and scan all the jobs of the other queues.
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n int, after_priorities int[], after_ids bigint[], granted bigint[])
   RETURNS TABLE(id bigint, payload json, priority int, interruption smallint, queue varchar)
-  LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off AS $$
+  LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off
+  SET enable_sort = off SET jit = off AS $$ -- As in steam_queue_pending. The sorts left, of a few rows, would be compiled.
 #variable_conflict use_column
 DECLARE ids bigint[] := '{}'; missing int; star int := array_position(qs, '*');
 BEGIN

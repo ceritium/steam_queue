@@ -82,13 +82,16 @@ class BacklogTest < SteamQueue::TestCase
     end
   end
 
-  test "asking whether there are jobs, with a plan made when sorting them looked cheap" do
+  test "looking for jobs and claiming them, with plans made when sorting them looked cheap" do
     insert :failed, analyze: false, priority: "random() * 1000"
     execute "ANALYZE steam_queue_jobs"
+    process_id = SteamQueue::ProcessRecord.register(SecureRandom.uuid)
     Job.with_connection do
       assert_equal false, Job.pending?
+      assert_empty Job.claim(process_id, [ "*" ], 5)
       insert :ready, analyze: false, priority: "random() * 1000"
       assert_reads_few_rows(50) { assert Job.pending? }
+      assert_reads_few_rows(50) { assert_equal 5, Job.claim(process_id, [ "*" ], 5).size }
     end
   end
 
