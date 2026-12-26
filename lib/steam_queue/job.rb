@@ -15,9 +15,16 @@ module SteamQueue
     scope :removable, -> { where.not(state: :running).where("state <> 1 OR key IS NULL") }
 
     class << self
-      # As #retry!, for many
+      # As #retry!, for many. Returns how many.
       def retry_all
-        failed.update_all("state = CASE WHEN key IS NULL THEN 1 ELSE 0 END, error = NULL, interruption = NULL, crashes = 0")
+        # Those that ran apart from their limit, one by one. PostgreSQL can't read a payload as JSON if any argument has a null byte.
+        apart = "key IS NULL AND strpos(payload::text, '\"steam_queue_limit\":[') > 0"
+        transaction do
+          # Found before changing the others, as the ones to retry can be the first of a query
+          jobs = failed.where(apart).order(:id).lock.to_a
+          others = failed.where("NOT (#{apart})").update_all("state = CASE WHEN key IS NULL THEN 1 ELSE 0 END, error = NULL, interruption = NULL, crashes = 0")
+          jobs.each(&:retry!).size + others
+        end
       end
 
       # Only inserts: taking a lock on the key here would hold it until the caller's transaction ends.
@@ -130,11 +137,12 @@ module SteamQueue
 
     def job_class = payload["job_class"]
 
-    # Puts a failed job back in the queue
+    # Puts a failed job back in the queue, with its limit even if it ran apart from it
     def retry!
       with_lock do
         raise ArgumentError, "Job #{id} is #{state}, not failed" unless failed?
 
+        self.key, self.key_limit = payload["steam_queue_limit"] unless key
         update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, crashes: 0)
       end
     end

@@ -179,6 +179,42 @@ class ConcurrencyTest < SteamQueue::TestCase
     assert_empty Job.claim(@process_id, [ "*" ], 5, after: after, granted: [ 2 ])
   end
 
+  class NoteJob < ApplicationJob
+    limits_concurrency key: "k"
+
+    def perform(note) = nil
+  end
+
+  { "one by one" => -> { Job.failed.order(:id).map(&:retry!).size }, "all at once" => -> { Job.retry_all } }.each do |name, retry_failed|
+    test "a job that ran apart from its limit has it again if it's retried by hand, #{name}" do
+      NoteJob.perform_later("a")
+      # PostgreSQL can't read the JSON of the second one
+      [ "b", "\0" ].each { |note| NoteJob.perform_later(note) }
+      Job.admit(10)
+      Job.blocked.each(&:run_now!)
+      RecordJob.perform_later('"steam_queue_limit":[')
+      Job.where(key: nil).update_all(state: :failed, error: "error")
+      assert_equal %w[ ready failed failed failed ], states
+
+      assert_equal 3, instance_exec(&retry_failed)
+      assert_equal %w[ ready arriving arriving ready ], states
+      assert_equal [ [ "ConcurrencyTest::NoteJob/k", 1 ] ] * 3 + [ [ nil, nil ] ], Job.order(:id).pluck(:key, :key_limit)
+      assert_empty Job.where.not(error: nil)
+      Job.admit(10)
+      assert_equal %w[ ready blocked blocked ready ], states
+    end
+  end
+
+  test "retrying many doesn't go past the ones that were chosen" do
+    2.times { NoteJob.perform_later("a") }
+    Job.admit(10)
+    Job.blocked.sole.run_now!
+    2.times { RecordJob.perform_later("a") }
+    Job.where(key: nil).update_all(state: :failed)
+    assert_equal 2, Job.where(id: Job.failed.order(:id).limit(2).select(:id)).retry_all
+    assert_equal %w[ ready arriving ready failed ], states
+  end
+
   class SolidQueueJob < ActiveJob::Base
     # What Solid Queue adds to every job
     class_attribute :concurrency_key, :concurrency_on_conflict
