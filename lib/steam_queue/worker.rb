@@ -215,8 +215,8 @@ module SteamQueue
         admitted = backing_off(->(time) { @next_admission = time }) { Job.admit(BATCH_SIZE) }
         @next_admission = [ @next_admission, now + ADMISSION_RETRY_INTERVAL ].max unless admitted
         @admission_pending = !admitted || admitted == BATCH_SIZE
-        # They can be before the last job it claimed
-        @full_claim_pending = true if admitted&.positive?
+        # They can be before the last job it claimed. Even if there are none: another worker may have admitted them meanwhile.
+        @full_claim_pending = true if admitted
         admitted
       end
 

@@ -80,6 +80,21 @@ class ListenNotifyTest < SteamQueue::TestCase
     end
   end
 
+  test "runs the jobs that another worker admitted while it waited for its turn" do
+    with_worker(threads: 2, polling_interval: 30) do
+      wait_until { listener_pids.any? }
+      sleep 0.3
+      Job.transaction do
+        SteamQueue::Functions.call("pg_advisory_xact_lock(hashtext('steam_queue'), 1)")
+        Thread.new { LimitedJob.perform_later("a") }.join
+        # The worker looks for it, and can't admit it
+        sleep 0.3
+        assert_equal 1, Job.admit(10)
+      end
+      assert_runs_soon "a"
+    end
+  end
+
   class DirectRecord < ActiveRecord::Base
     self.abstract_class = true
   end
