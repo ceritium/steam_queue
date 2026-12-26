@@ -158,20 +158,23 @@ end
 class CrashTest < SteamQueue::TestCase
   test "looks for jobs soon after a wake-up that came too early, but only once" do
     looks = Concurrent::Array.new
+    pause = nil
     looking = ->(name, seconds) do
       original = Job.method(name)
       ->(*args, **options) do
         looks << (options.any? ? :new_ones : name)
-        sleep seconds
+        pause = seconds
         original.call(*args, **options)
       end
     end
     # So that it's never time for both at once
-    stub(Job, :admit, looking.(:admit, 0.004)) do
-      stub(Job, :claim, looking.(:claim, 0.007)) do
+    stub(Job, :admit, looking.(:admit, 0.1)) do
+      stub(Job, :claim, looking.(:claim, 0.17)) do
         with_worker(polling_interval: 30, heartbeat_interval: 30) do |worker|
           worker.instance_variable_set(:@next_sweep, Float::INFINITY)
-          drained = -> { size = looks.size; sleep 0.3; size == looks.size }
+          # Whatever the machine takes to look
+          worker.define_singleton_method(:backing_off) { |schedule, &look| look.call.tap { schedule.call(now + pause) } }
+          drained = -> { size = looks.size; sleep 0.5; size == looks.size }
           wait_until(&drained)
           RecordJob.perform_later("a")
           worker.instance_variable_get(:@wake) << true
@@ -179,10 +182,9 @@ class CrashTest < SteamQueue::TestCase
           wait_until(&drained)
 
           looks.clear
-          2.times do
-            worker.instance_variable_get(:@wake) << true
-            sleep 0.02
-          end
+          worker.instance_variable_get(:@wake) << true
+          wait_until { looks.include?(:claim) }
+          worker.instance_variable_get(:@wake) << true
           sleep 1
           assert_equal({ admit: 2, claim: 2 }, looks.tally.except(:new_ones))
         end

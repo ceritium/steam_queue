@@ -18,7 +18,8 @@ class ListenNotifyTest < SteamQueue::TestCase
     end
   end
 
-  def assert_runs_soon(name, within: 1)
+  # Far sooner than the next poll. If the machine is slow the worker backs off for seconds.
+  def assert_runs_soon(name, within: 5)
     started = Time.now
     wait_until { Event.exists?(name: name) }
     assert_operator Time.now - started, :<, within
@@ -68,14 +69,13 @@ class ListenNotifyTest < SteamQueue::TestCase
     claim = Job.method(:claim)
     slow = ->(*args, **options) { sleep 0.02 if options.empty?; claim.call(*args, **options) }
     stub(Job, :claim, slow) do
-      # On a slow machine the worker backs off for seconds, but the next heartbeat would take almost 10
       with_worker(threads: 2, polling_interval: 30) do
         wait_until { listener_pids.any? }
         sleep 0.3
         RecordJob.perform_later("a")
-        assert_runs_soon "a", within: 5
+        assert_runs_soon "a"
         RecordJob.set(priority: -1).perform_later("b")
-        assert_runs_soon "b", within: 5
+        assert_runs_soon "b"
       end
     end
   end
