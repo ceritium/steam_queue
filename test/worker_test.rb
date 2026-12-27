@@ -156,6 +156,23 @@ class FiberWorkerTest < SteamQueue::TestCase
 end
 
 class CrashTest < SteamQueue::TestCase
+  test "admits one full batch after another, and rests after the last one" do
+    sizes = [ SteamQueue::Worker::BATCH_SIZE ] * 2 + [ 1 ]
+    admissions = 0
+    ready = false
+    stub(Job, :pending?, -> { ready }) do
+      stub(Job, :admit, ->(_) { admissions += 1; sizes.shift || 0 }) do
+        with_worker do |worker|
+          worker.define_singleton_method(:backing_off) { |schedule, &look| look.call.tap { schedule.call(now + 30) } }
+          ready = true
+          wait_until { admissions == 3 }
+          sleep 0.5
+          assert_equal 3, admissions
+        end
+      end
+    end
+  end
+
   test "looks for jobs soon after a wake-up that came too early, but only once" do
     looks = Concurrent::Array.new
     pause = nil
