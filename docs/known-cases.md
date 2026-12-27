@@ -36,6 +36,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 - **Opening a transaction with SQL (`BEGIN`) and rescuing a `Timeout` that cuts off one of its queries.** It's rolled back, and the job counts as succeeded. Use `transaction`.
 - **Using a `Timeout` that fires just as the `BEGIN` of a transaction is answered**, before Active Record takes note. The job fails with `LeftOpen`, even if it has a `retry_on` for the timeout or rescues it. We only saw it by forcing that moment. A slow `BEGIN` is fine.
 - **Leaving another `search_path`, if the tables of the queue are in that schema too**, e.g. with Apartment and `switch!`. The job is finished in the wrong tables, so it's run again every 10 seconds. `switch` with a block is fine.
+- **An `on_overrun` that hangs**, as the other jobs noticed in the same heartbeat may never be told. Those of the next heartbeats are, and no job is affected. A thread for each would tell them all, but 50 jobs at once would start 50 threads, and a queue of notices isn't worth it for something so rare. Give the block its own timeouts.
 
 ## Failover
 

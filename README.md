@@ -269,6 +269,7 @@ end
 - Workers look in each heartbeat, every 10 s, so it can be told that much later.
 - It's told once per execution. A retry starts from zero.
 - The block runs in another thread, while the job goes on. It doesn't have the job's `Current`, and must not change the job.
+- Give the block its own timeouts, e.g. for HTTP. If it hangs, the other jobs that were noticed in the same heartbeat may never be told.
 
 The jobs that don't inherit from `ApplicationJob`, like those of `deliver_later` and Active Storage, need it in `ActiveJob::Base`:
 
