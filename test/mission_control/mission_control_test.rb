@@ -74,6 +74,16 @@ class MissionControlTest < SteamQueue::TestCase
     stub(app_adapter, :queues, -> { [] }) { page "/scheduled/jobs", "tr.job", 1 }
   end
 
+  test "a job opened from the page of its queue, whatever its name" do
+    %w[ Reports real.time moved ].each { |queue| RecordJob.set(queue: queue).perform_later(queue) }
+    Job.where(queue: "moved").update_all(queue: "other")
+
+    %w[ Reports real.time other ].each do |queue|
+      page "/queues/#{queue.parameterize}", "tr.job", 1
+      page css_select("tr.job a").first["href"].delete_prefix(ROOT)
+    end
+  end
+
   test "finished jobs" do
     RecordJob.perform_later("a")
     DiscardedJob.perform_later

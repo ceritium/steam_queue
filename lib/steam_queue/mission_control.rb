@@ -51,7 +51,8 @@ module SteamQueue
     end
 
     def find_job(job_id, relation)
-      jobs = records(relation).where(active_job_id: job_id)
+      # Whatever its queue, as the links of Mission Control simplify the name, e.g. real.time to real-time
+      jobs = records(relation).unscope(where: :queue).where(active_job_id: job_id)
       # Without a status, whatever the job is doing, or how it ended
       job = jobs.last || (ExecutionRecord.where(active_job_id: job_id).last unless relation.status)
       proxies([ job ]).first if job
