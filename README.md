@@ -71,7 +71,7 @@ Idle workers look for jobs every 0.1 s (`polling_interval`). To run them as soon
 SteamQueue.listen_notify = true
 ```
 
-Each worker then keeps one more connection, outside the pool. Polling remains as a fallback, for scheduled jobs, and for those that get their slot from another worker, so you can raise `polling_interval` if those can wait.
+Each worker then keeps one more connection, outside the pool. Polling remains as a fallback, for scheduled jobs, for those that get their slot from another worker, and for those that a worker gives back when it stops, so you can raise `polling_interval` if those can wait.
 
 Through PgBouncer in transaction mode notifications don't arrive, and workers just poll. To listen on a direct connection, give the name of an Active Record class that has one:
 

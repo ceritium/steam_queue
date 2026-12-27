@@ -23,8 +23,10 @@ module SteamQueue
         transaction do
           # Found before changing the others, as the ones to retry can be the first of a query
           jobs = failed.where(apart).order(:id).lock.to_a
-          others = failed.where("NOT (#{apart})").update_all("state = CASE WHEN key IS NULL THEN 1 ELSE 0 END, error = NULL, interruption = NULL, crashes = 0")
-          jobs.each(&:retry!).size + others
+          others = failed.where("NOT (#{apart})")
+          Notifier.notify(unscoped.where(id: others.select(:id)).distinct.pluck(:queue)) if SteamQueue.listen_notify
+          count = others.update_all("state = CASE WHEN key IS NULL THEN 1 ELSE 0 END, error = NULL, interruption = NULL, crashes = 0")
+          jobs.each(&:retry!).size + count
         end
       end
 
@@ -124,8 +126,7 @@ module SteamQueue
         end
 
         def notify(rows)
-          queues = rows.reject { |row| row[:state] == :scheduled }.pluck(:queue).uniq
-          Notifier.notify(queues) if queues.any?
+          Notifier.notify(rows.reject { |row| row[:state] == :scheduled }.pluck(:queue).uniq)
         end
 
         def initial_state(key, scheduled_at = nil)
@@ -145,6 +146,7 @@ module SteamQueue
 
         self.key, self.key_limit = payload["steam_queue_limit"] unless key
         update!(state: self.class.send(:initial_state, key), error: nil, interruption: nil, crashes: 0)
+        notify
       end
     end
 
@@ -155,7 +157,13 @@ module SteamQueue
         elsif blocked? then update!(state: :ready, key: nil, key_limit: nil)
         else raise ArgumentError, "Job #{id} is #{state}, not scheduled nor blocked"
         end
+        notify
       end
     end
+
+    private
+      def notify
+        Notifier.notify([ queue ]) if SteamQueue.listen_notify
+      end
   end
 end

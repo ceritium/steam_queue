@@ -55,6 +55,19 @@ class ListenNotifyTest < SteamQueue::TestCase
     end)
   end
 
+  test "notifies the jobs that are retried, or run before their time" do
+    %w[ a b c d e ].each { |queue| RecordJob.set(queue: queue, wait: 1.hour).perform_later(queue) }
+    scheduled, *failed = Job.order(:id).to_a
+    Job.where(id: failed).update_all(state: :failed, run_at: nil)
+    failed.each(&:reload)
+
+    assert_equal %w[ a ], notifications { scheduled.run_now! }
+    assert_equal %w[ b ], notifications { failed.first.retry! }
+    assert_equal %w[ c ], notifications { Job.order(:id).limit(1).retry_all }
+    assert_equal %w[ d e ], notifications { Job.retry_all }.sort
+    assert_empty notifications { Job.retry_all }
+  end
+
   test "a failed notification doesn't make enqueueing fail" do
     call = SteamQueue::Functions.method(:call)
     SteamQueue::Functions.singleton_class.silence_redefinition_of_method(:call)
