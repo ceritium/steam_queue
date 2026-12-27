@@ -114,7 +114,8 @@ END $$;
 -- with the same rank are mixed by priority. * is every queue.
 -- Skips the jobs of each queue up to a priority and id, except the ones in granted, as finding the first one means reading
 -- all the claimed ones not yet vacuumed. If the priority is null it skips the queue.
--- With several queues in a rank it locks up to n jobs of each for a moment, to choose among them without scanning the rest.
+-- With several queues in a rank it chooses the jobs before it locks them. If it locked those it chooses from, up to n of each queue,
+-- another claim would find none and leave them waiting.
 -- A range instead of queue = q, because only the index by queue can return it in order. With =, the planner can choose
 -- the other one, and scan all the jobs of the other queues.
 CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n int, after_priorities int[], after_ids bigint[], granted bigint[])
@@ -122,7 +123,7 @@ CREATE OR REPLACE FUNCTION steam_queue_claim(p bigint, qs text[], ranks int[], n
   LANGUAGE plpgsql SET plan_cache_mode = force_generic_plan SET enable_seqscan = off SET enable_bitmapscan = off
   SET enable_sort = off SET jit = off AS $$ -- As in steam_queue_pending. The sorts left, of a few rows, would be compiled.
 #variable_conflict use_column
-DECLARE ids bigint[] := '{}'; missing int; star int := array_position(qs, '*');
+DECLARE ids bigint[] := '{}'; best bigint[]; taken bigint[]; missing int; reach int; star int := array_position(qs, '*');
 BEGIN
   PERFORM FROM steam_queue_processes WHERE id = p AND last_heartbeat_at > '-infinity' FOR KEY SHARE;
   IF NOT FOUND THEN RETURN; END IF;
@@ -136,13 +137,22 @@ BEGIN
         SELECT id FROM steam_queue_jobs WHERE state = 1 AND (priority, id) > (after_priorities[star], after_ids[star]) AND id <> ALL(ids)
         ORDER BY priority, id LIMIT missing FOR UPDATE SKIP LOCKED);
     ELSE
-      ids := ids || ARRAY(
-        SELECT j.id FROM unnest(qs, ranks, after_priorities, after_ids) q(name, rank, after_priority, after_id) CROSS JOIN LATERAL (
-          SELECT i.id, i.priority FROM steam_queue_jobs i
-          WHERE i.state = 1 AND (i.queue, i.priority, i.id) > (q.name, q.after_priority, q.after_id) AND i.queue <= q.name
-          ORDER BY i.queue, i.priority, i.id LIMIT missing FOR UPDATE SKIP LOCKED) j
-        WHERE q.rank = r AND q.after_priority IS NOT NULL
-        ORDER BY j.priority, j.id LIMIT missing);
+      reach := missing;
+      LOOP
+        -- Other claims may have the first ones, so it looks further until it has enough
+        reach := reach * 2;
+        best := ARRAY(
+          SELECT j.id FROM unnest(qs, ranks, after_priorities, after_ids) q(name, rank, after_priority, after_id) CROSS JOIN LATERAL (
+            SELECT i.id, i.priority FROM steam_queue_jobs i
+            WHERE i.state = 1 AND (i.queue, i.priority, i.id) > (q.name, q.after_priority, q.after_id) AND i.queue <= q.name
+            ORDER BY i.queue, i.priority, i.id LIMIT reach) j
+          WHERE q.rank = r AND q.after_priority IS NOT NULL
+          ORDER BY j.priority, j.id LIMIT reach);
+        taken := ARRAY(
+          SELECT id FROM steam_queue_jobs WHERE id = ANY(best) AND state + 0 = 1 ORDER BY priority, id LIMIT missing FOR UPDATE SKIP LOCKED);
+        EXIT WHEN cardinality(taken) = missing OR cardinality(best) < reach;
+      END LOOP;
+      ids := ids || taken;
     END IF;
   END LOOP;
 

@@ -71,6 +71,29 @@ class QueuesTest < SteamQueue::TestCase
     assert_equal %w[ a a b ], Job.claim(process_id, [ "a", "*" ], 10).map(&:last)
   end
 
+  # The jobs of a claim when another one of some jobs hasn't committed yet
+  def claim_during_another(queues, size)
+    ids = Array.new(2) { SteamQueue::ProcessRecord.register(SecureRandom.uuid) }
+    Job.transaction do
+      assert_equal size, Job.claim(ids.first, queues, size).size
+      Thread.new { Job.claim(ids.last, queues, 5).map(&:first) }.join(5)&.value
+    end
+  end
+
+  test "a claim takes the jobs that another one at the same time leaves, without waiting for it" do
+    [ [ %w[ m_a m_b ] ], %w[ m_a m_b ], [ "*" ], [ [ "m_a" ], "*" ] ].each do |queues|
+      Job.delete_all
+      enqueue(*%w[ m_a m_b ] * 5)
+      assert_equal 5, claim_during_another(queues, 5)&.size, queues.inspect
+    end
+  end
+
+  test "a claim finds the next jobs by priority even if others are claiming many before them" do
+    50.times { |i| enqueue %w[ m_a m_b m_b ][i % 3], priority: 50 - i }
+    expected = Job.order(:priority).ids[40, 5]
+    assert_equal expected, claim_during_another([ %w[ m_a m_b ] ], 40)
+  end
+
   test "leaves queues out, also those that appear later" do
     enqueue "llm", "a"
     with_worker(queues: [ "*", "-llm*" ], threads: 1) do

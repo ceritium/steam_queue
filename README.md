@@ -94,7 +94,36 @@ workers:
 - The queues that start with `-` are left out, wherever they are in the list.
 - The queues that match the same entry are mixed by the `priority` of their jobs, which is also the order inside each queue.
 
-New queues are found as soon as they have jobs. Patterns and exclusions look for the names of the queues often, which takes about 0.6 ms with 100 queues. Plain names and `"*"` don't need it.
+New queues are found as soon as they have jobs.
+
+#### The cost of patterns
+
+A plain name and `"*"` cost the same however many queues there are. Patterns, and `"*"` with exclusions, first find the names of the queues and then look in each one that matches, so it depends on how many of them have jobs ready. With 4 workers of 5 threads, on the computer of the [benchmark](#benchmark):
+
+| Queues that match | 2 | 10 | 100 | 1,000 |
+|---|---:|---:|---:|---:|
+| Empty jobs per second (13,500 with `"*"`) | 12,700 | 12,100 | 8,000 | 1,700 |
+| Added to each search for jobs, at most | | 0.2 ms | 1.3 ms | 9 ms |
+
+A worker searches when a thread is free, so it's noticed with many short jobs, and hardly with a few dozen queues or jobs that take longer: with 100 queues and jobs of 50 ms it was 8% slower. With hundreds of queues, e.g. one per customer, use `"*"` with priorities, or a single queue with a [concurrency key](#concurrency-limits).
+
+#### What to watch
+
+How long the oldest job ready in each queue has been waiting. If it keeps growing, there aren't enough workers for that queue, or the ones before it in their list never empty. The number of rows is also how many queues the patterns have to look in:
+
+```sql
+SELECT queue, count(*) AS jobs, now() - min(greatest(created_at, run_at)) AS oldest
+FROM steam_queue_jobs WHERE state = 1 GROUP BY queue ORDER BY oldest DESC;
+```
+
+It counts the time that a job waited for its concurrency key too, and reads all the jobs ready, so don't run it every second with millions of them.
+
+If you use patterns, also what each search takes, with [`pg_stat_statements`](https://www.postgresql.org/docs/current/pgstatstatements.html). If it goes up there are more queues, or a [long transaction](#long-transactions) is open:
+
+```sql
+SELECT substring(query FROM 'steam_queue_[a-z]+') AS function, sum(calls) AS calls, sum(total_exec_time) / sum(calls) AS mean_ms
+FROM pg_stat_statements WHERE query LIKE 'SELECT * FROM steam_queue_%' GROUP BY 1;
+```
 
 ### Stopping
 
