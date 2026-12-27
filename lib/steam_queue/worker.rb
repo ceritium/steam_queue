@@ -360,7 +360,8 @@ module SteamQueue
         @listener&.stop
         @pool.close
         if drained?
-          # What's left never started
+          # What's left without an execution never started, and can't anymore
+          @running.each_pair { |key, token| @running.delete(key) unless token.execution }
           attempt { release_lost_claims if ProcessRecord.heartbeat(@process_id) }
           return release(crashed:)
         end

@@ -615,6 +615,26 @@ class LostJobsTest < SteamQueue::TestCase
     def perform = Async { raise NotImplementedError }.wait
   end
 
+  class StopsReactorWithWorkJob < ApplicationJob
+    cattr_accessor :work
+    def perform
+      RecordJob.perform_later("a")
+      # Without letting the reactor start it
+      Thread.pass until work.size == 1
+      Async { raise NotImplementedError }.wait
+    end
+  end
+
+  test "a job that a stopped reactor didn't start isn't interrupted" do
+    StopsReactorWithWorkJob.perform_later
+    worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02)
+    StopsReactorWithWorkJob.work = worker.instance_variable_get(:@pool).instance_variable_get(:@work)
+    assert_raises(SteamQueue::Pool::Died) { Timeout.timeout(5) { worker.run } }
+    assert_equal [ "ready", nil, nil ], Job.last.values_at(:state, :interruption, :process_id)
+    drain
+    assert_equal [ "a" ], Event.names
+  end
+
   test "the jobs of a worker whose reactor stopped are released at once" do
     [ SleepingJob, StopsReactorJob ].each(&:perform_later)
     worker = SteamQueue::Worker.new(fibers: 2, polling_interval: 0.02)

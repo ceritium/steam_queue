@@ -18,7 +18,7 @@ Looked at and left as they are. They aren't bugs to report or fix, unless someth
 
 ## Fiber workers
 
-- **A job can stop the reactor, and its worker with it**, if a task that it starts with `Async` or `Fiber.schedule` raises something that isn't a `StandardError`, like `NotImplementedError`. No job is lost nor repeated: those running are interrupted.
+- **A job can stop the reactor, and its worker with it**, if a task that it starts with `Async` or `Fiber.schedule` raises something that isn't a `StandardError`, like `NotImplementedError`. No job is lost nor repeated: those running are interrupted, and those that hadn't started go back to the queue.
 - **When the reactor stops, some of its jobs fail with `Async::Cancel`** instead of `SteamQueue::Interrupted`, so a `retry_on` for the latter doesn't retry them. They stay in `SteamQueue::Job.failed`.
 
 ## Workers that stop or die
