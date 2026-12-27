@@ -81,6 +81,7 @@ class MissionControlTest < SteamQueue::TestCase
     %w[ Reports real.time other ].each do |queue|
       page "/queues/#{queue.parameterize}", "tr.job", 1
       page css_select("tr.job a").first["href"].delete_prefix(ROOT)
+      assert_select ".tag a", queue
     end
   end
 
@@ -158,6 +159,7 @@ class MissionControlTest < SteamQueue::TestCase
     post "#{ROOT}/jobs/#{job.job_id}/dispatch"
     drain
     assert_equal %w[ a ], Event.names
+    assert_includes 0..60, ActiveJob.jobs.finished.first.duration
   end
 
   test "running a blocked job now, without taking the slot of another one" do
@@ -235,6 +237,9 @@ class MissionControlTest < SteamQueue::TestCase
     page "/recurring_tasks", "tr.recurring_task", 2
     assert_match "RecordJob", response.body
     page "/recurring_tasks/elsewhere"
+    with_keywords = SteamQueue::Recurring.new({ "report" => { class: "RecordJob", args: [ 42, { format: "pdf" } ], schedule: "* * * * *" } })
+    assert_equal [ "monthly" ], app_adapter.find_recurring_task("report")[:arguments]
+    stub(SteamQueue::Recurring, :from_file, ->(*) { with_keywords }) { assert_equal [ 42, { format: "pdf" } ], app_adapter.find_recurring_task("report")[:arguments] }
 
     put "#{ROOT}/recurring_tasks/report"
     assert_equal "Enqueued recurring task report", flash[:notice]

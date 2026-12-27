@@ -4,6 +4,7 @@ module SteamQueue
   class ExecutionRecord < Record
     self.table_name = "steam_queue_executions"
 
+    attribute :created_at, Timestamp.new
     attribute :started_at, Timestamp.new
     attribute :finished_at, Timestamp.new
 

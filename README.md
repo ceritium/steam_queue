@@ -332,7 +332,7 @@ mount MissionControl::Jobs::Engine, at: "/jobs"
 
 It shows the jobs, their errors, the workers and the recurring tasks, and it can retry, discard and run jobs.
 
-- Finished jobs are the ones in the [history](#history) that succeeded or were discarded. The attempts that were retried, crashed or interrupted are only in `SteamQueue::ExecutionRecord`.
+- Finished jobs are the ones in the [history](#history) that succeeded or were discarded. Their duration is how long they ran, without the wait. The attempts that were retried, crashed or interrupted are only in `SteamQueue::ExecutionRecord`.
 - "Run now" on a blocked job runs it apart from its concurrency limit, along with those that have a slot. If it fails and is retried, it has its limit again.
 - What a recurring task runs is read from `config/recurring.yml`. With another file they are shown without it, and can't be run from there.
 - Queues can't be paused. Those without pending jobs are shown if they're among the last 1,000 jobs or executions.

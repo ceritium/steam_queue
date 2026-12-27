@@ -129,9 +129,11 @@ module SteamQueue
           raw_data = record.as_json(except: :recorded_payload)
           attributes = {
             raw_data: raw_data.merge("payload" => payload), filtered_raw_data: raw_data.merge("payload" => payload.merge("arguments" => arguments)),
-            blocked_by: record.key, **(record.is_a?(Job) ? attributes_of_job(record, failed_at) : { status: :finished, finished_at: record.finished_at })
+            blocked_by: record.key, **(record.is_a?(Job) ? attributes_of_job(record, failed_at) : attributes_of_execution(record))
           }
-          ActiveJob::JobProxy.new(payload).extend(WithQueue).tap { |job| attributes.each { |name, value| job.public_send(:"#{name}=", value) } }
+          # Its queue can have changed since it was enqueued
+          job = ActiveJob::JobProxy.new(payload.merge("queue_name" => record.queue)).extend(WithQueue)
+          job.tap { attributes.each { |name, value| job.public_send(:"#{name}=", value) } }
         end
       end
 
@@ -145,6 +147,9 @@ module SteamQueue
         else { status: }
         end
       end
+
+      # Mission Control counts the duration from scheduled_at
+      def attributes_of_execution(execution) = { status: :finished, finished_at: execution.finished_at, scheduled_at: execution.started_at }
 
       # Splits what SteamQueue.describe joined. The message can have several lines.
       def execution_error(text)
@@ -177,7 +182,7 @@ module SteamQueue
         records.map do |record|
           task = config&.task(record.key)
           { id: record.key, schedule: record.schedule, next_time: record.next_run_at, last_enqueued_at: last_enqueued_at[record.key],
-            **(task ? { job_class_name: task.job_class.name, arguments: [ *task.arguments, *task.keywords.presence ], queue_name: task.options[:queue], priority: task.options[:priority] } : {}) }
+            **(task ? { job_class_name: task.job_class.name, arguments: task.arguments + [ task.keywords ].compact_blank, queue_name: task.options[:queue], priority: task.options[:priority] } : {}) }
         end
       end
 

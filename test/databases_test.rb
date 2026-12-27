@@ -59,13 +59,16 @@ class DatabasesTest < SteamQueue::TestCase
 
   test "times are right whatever the time zone of Active Record" do
     original = ActiveRecord.default_timezone, ENV["TZ"]
+    RecordJob.perform_later("a")
+    drain
     ActiveRecord.default_timezone = :local
-    ENV["TZ"] = Time.now.utc_offset.zero? ? "Asia/Tokyo" : "UTC"
+    ENV["TZ"] = "Asia/Tokyo"
     RecordJob.set(wait: 1.hour).perform_later("a")
     SteamQueue::Recurring.new("task" => { "class" => "RecordJob", "schedule" => "every minute" }).sync
     seconds = ->(column, table) { execute("SELECT extract(epoch FROM #{column} - now()) AS s FROM #{table}").getvalue(0, 0).to_f }
     assert_in_delta 3600, seconds.("run_at", "steam_queue_jobs"), 5
     assert_in_delta 30, seconds.("next_run_at", "steam_queue_recurring"), 31
+    [ Job, SteamQueue::ExecutionRecord ].each { |model| assert_equal 1, model.where(created_at: 1.minute.ago..1.minute.from_now).count }
   ensure
     ActiveRecord.default_timezone, ENV["TZ"] = original
   end

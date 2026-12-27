@@ -3,6 +3,7 @@ module SteamQueue
     self.table_name = "steam_queue_jobs"
 
     attribute :run_at, Timestamp.new
+    attribute :created_at, Timestamp.new
 
     # Also hardcoded in functions.sql
     enum :state, { arriving: 0, ready: 1, blocked: 2, running: 3, failed: 4, scheduled: 5 }
